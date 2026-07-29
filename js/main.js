@@ -1,0 +1,436 @@
+/* MindLocal — 主入口：应用状态、视图切换、指令面板、一句话生成、快捷键、Toast */
+(function () {
+  'use strict';
+  const ML = window.ML;
+  const $ = s => document.querySelector(s);
+  const t0 = performance.now();
+
+  // ================= 应用状态 =================
+  ML.app = {
+    docs: [],          // 所有文档
+    doc: null,         // 当前文档
+    sel: null,         // 选中节点 id
+    view: 'canvas',
+    tab: 'ai',
+    zoom: 1,
+    pan: { x: 24, y: 24 },
+    inline: null,      // AI 续写建议 {nodeId, suggestions, shown}
+    chat: [],          // Copilot 对话
+    live: false,
+    settings: ML.store.loadSettings(),
+    dirty: false,
+  };
+
+  // ================= 事件 / 提交 =================
+  let saveTimer = null;
+  ML.commit = function (label, opts) {
+    opts = opts || {};
+    const app = ML.app;
+    app.doc.updated = Date.now();
+    if (!opts.skipHistory) ML.snapshotHistory(label);
+    app.dirty = true;
+    updateSaveChip();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { ML.saveAll(); app.dirty = false; updateSaveChip(); }, 600);
+    if (!opts.skipRender) ML.render();
+  };
+
+  ML.snapshotHistory = function (label) {
+    const doc = ML.app.doc;
+    doc.history.unshift({ time: Date.now(), label: label || '编辑', snapshot: JSON.stringify(doc.root) });
+    if (doc.history.length > 20) doc.history.length = 20;
+  };
+
+  ML.saveAll = function () {
+    const app = ML.app;
+    const i = app.docs.findIndex(d => d.id === app.doc.id);
+    if (i >= 0) app.docs[i] = app.doc;
+    ML.store.saveDocs(app.docs);
+    ML.store.setCurrentId(app.doc.id);
+  };
+
+  function updateSaveChip() {
+    const chip = $('#tbSaveChip');
+    chip.classList.toggle('dirty', ML.app.dirty);
+    $('#tbSaveText').textContent = ML.app.dirty ? '本地 · 保存中…' : '本地 · 已保存 ' + ML.fmtTime(Date.now());
+  }
+
+  ML.select = function (id) {
+    if (ML.app.sel === id) return;
+    ML.app.sel = id;
+    if (ML.app.inline && ML.app.inline.nodeId !== id) ML.app.inline = null;
+    ML.render();
+    if (!$('#sidePanel').classList.contains('hidden')) ML.panels.renderPanel();
+  };
+
+  // ================= 视图切换 =================
+  const VIEW_ORDER = ['canvas', 'outline', 'present', 'library', 'templates', 'mcp'];
+  ML.setView = function (v) {
+    const app = ML.app;
+    app.view = v;
+    document.querySelectorAll('[data-view-panel]').forEach(el => {
+      el.classList.toggle('hidden', el.dataset.viewPanel !== v);
+    });
+    const i = VIEW_ORDER.indexOf(v);
+    $('#railThumb').style.top = (v === 'sync' ? railSyncTop() : 12 + i * 48) + 'px';
+    if (v === 'outline') ML.views.renderOutline();
+    if (v === 'present') { ML.views.presentReset(); ML.views.renderPresent(); }
+    if (v === 'library') ML.views.renderLibrary();
+    if (v === 'templates') ML.views.renderTemplates();
+    if (v === 'mcp') ML.views.renderMcp();
+    if (v === 'sync') ML.views.renderSync();
+    if (v === 'canvas') ML.render();
+  };
+  function railSyncTop() {
+    const rail = document.querySelector('.rail');
+    return rail.clientHeight - 44 - 12;
+  }
+
+  ML.render = function () {
+    if (ML.app.view === 'canvas') ML.canvas.render();
+    updateTitlebar();
+  };
+
+  function updateTitlebar() {
+    const doc = ML.app.doc;
+    $('#tbDocName').textContent = doc.name + '.mind';
+    $('#tbDocPath').textContent = '~/Documents/Mind/' + (doc.folder || '') + '/';
+  }
+
+  // ================= 文档管理 =================
+  ML.openDoc = function (id) {
+    const app = ML.app;
+    const doc = app.docs.find(d => d.id === id);
+    if (!doc) return;
+    app.doc = doc;
+    app.sel = null;
+    app.inline = null;
+    app.chat = [];
+    ML.store.setCurrentId(id);
+    ML.canvas.resetView();
+    ML.render();
+    ML.panels.refreshSideOutline();
+    if (!$('#sidePanel').classList.contains('hidden')) ML.panels.renderPanel();
+  };
+
+  ML.deleteDoc = function (id) {
+    const app = ML.app;
+    app.docs = app.docs.filter(d => d.id !== id);
+    if (!app.docs.length) app.docs.push(ML.sampleDoc());
+    ML.store.saveDocs(app.docs);
+    if (app.doc.id === id) ML.openDoc(app.docs[0].id);
+  };
+
+  ML.exportDoc = function () {
+    const doc = ML.app.doc;
+    const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = doc.name + '.mind';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    ML.toast({ msg: '已导出 ' + doc.name + '.mind' });
+  };
+
+  // ================= Toast =================
+  ML.toast = function (opt) {
+    const wrap = $('#toastWrap');
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.innerHTML = `${opt.ava ? `<span class="toast-ava" style="background:${opt.avaColor || '#D8563C'}">${opt.ava}</span>` : ''}<span class="toast-msg"></span>${opt.action ? '<span class="toast-act">查看</span>' : ''}`;
+    el.querySelector('.toast-msg').textContent = opt.msg;
+    if (opt.action) el.addEventListener('click', () => { opt.action(); el.remove(); });
+    wrap.appendChild(el);
+    setTimeout(() => el.remove(), 5100);
+  };
+
+  // ================= 指令面板 (Ctrl+K) =================
+  const palette = {
+    open() {
+      $('#paletteOverlay').classList.remove('hidden');
+      const input = $('#paletteInput');
+      input.value = '';
+      palette.refresh('');
+      setTimeout(() => input.focus(), 30);
+    },
+    close() { $('#paletteOverlay').classList.add('hidden'); },
+    isOpen() { return !$('#paletteOverlay').classList.contains('hidden'); },
+    hl: 0,
+    items: [],
+    refresh(q) {
+      const app = ML.app;
+      const selFound = app.sel && ML.findNode(app.doc.root, app.sel);
+      const selName = selFound ? selFound.node.text : null;
+      const all = [];
+      // AI 操作
+      all.push({ group: 'AI 操作', icon: '重', iconCls: 'green', t: '重构' + (selName ? '「' + selName + '」' : '分支结构'), s: '保留原文，只改层级与分组', right: '本地模型', run: () => ML.panels.runAi('重构分支结构', () => ML.ai.restructure(app.doc, selFound ? selFound.node : null)) });
+      all.push({ group: 'AI 操作', icon: '总', t: '总结为 5 条结论', s: '', run: () => ML.panels.runAi('总结这张图', () => ML.ai.summarize(app.doc)) });
+      all.push({ group: 'AI 操作', icon: '缺', t: '找出缺失分支', s: '', run: () => ML.panels.runAi('找出缺失分支', () => ML.ai.findMissing(app.doc)) });
+      all.push({ group: 'AI 操作', icon: 'M', iconCls: 'purple', t: '从 Notion 会议记录补充证据', s: '经 MCP · 需确认', run: () => ML.panels.runAi('从会议记录补充证据', () => ML.ai.conclusions(app.doc)) });
+      if (selFound) all.push({ group: 'AI 操作', icon: '续', iconCls: 'green', t: 'AI 续写「' + selName + '」', s: '生成 2 个子节点建议', right: '本地模型', run: () => { ML.setView('canvas'); ML.canvas.showInline(); } });
+      // 操作
+      all.push({ group: '操作', icon: '新', t: '一句话生成新导图', s: '', run: () => ML.gen.open() });
+      all.push({ group: '操作', icon: '出', t: '导出当前文档 (.mind)', s: '', run: () => ML.exportDoc() });
+      all.push({ group: '操作', icon: '签', t: '新建便签', s: '', run: () => { ML.setView('canvas'); ML.canvas.addSticky(); } });
+      // 跳转：视图
+      [['canvas', '画布'], ['outline', '大纲'], ['present', '演示'], ['library', '文件库'], ['templates', '模板'], ['mcp', 'MCP 连接'], ['sync', '存储与同步']].forEach(([v, name]) => {
+        all.push({ group: '跳转', icon: '→', t: name, s: '切换视图', run: () => ML.setView(v) });
+      });
+      // 跳转：文档
+      app.docs.forEach(d => {
+        if (d.id !== app.doc.id) all.push({ group: '跳转', icon: '文', t: d.name + '.mind', s: '', rightMono: '~/Mind/' + (d.folder || ''), run: () => { ML.openDoc(d.id); ML.setView('canvas'); } });
+      });
+      // 搜索节点
+      if (q) {
+        ML.walk(app.doc.root, n => {
+          if (n.text.toLowerCase().includes(q.toLowerCase())) {
+            all.push({ group: '节点', icon: '·', t: n.text, s: '定位到画布', run: () => { ML.setView('canvas'); ML.select(n.id); ML.canvas.centerNode(n.id); } });
+          }
+        });
+      }
+      const list = q ? all.filter(x => (x.t + (x.s || '') + x.group).toLowerCase().includes(q.toLowerCase()) || x.group === '节点') : all;
+      palette.items = list;
+      palette.hl = 0;
+      palette.renderList();
+    },
+    renderList() {
+      const wrap = $('#paletteList');
+      wrap.innerHTML = '';
+      let lastGroup = null;
+      palette.items.forEach((item, i) => {
+        if (item.group !== lastGroup) {
+          lastGroup = item.group;
+          const lb = document.createElement('div');
+          lb.className = 'pl-label';
+          lb.textContent = item.group;
+          wrap.appendChild(lb);
+        }
+        const el = document.createElement('div');
+        el.className = 'pl-item' + (i === palette.hl ? ' hl' : '');
+        el.innerHTML = `<span class="pl-icon ${item.iconCls || ''}">${item.icon}</span><div class="flex1"><div class="pl-t"></div>${item.s ? '<div class="pl-s"></div>' : ''}</div>${item.right ? `<span class="pl-right">${item.right}</span>` : ''}${item.rightMono ? `<span class="pl-right mono">${item.rightMono}</span>` : ''}`;
+        el.querySelector('.pl-t').textContent = item.t;
+        if (item.s) el.querySelector('.pl-s').textContent = item.s;
+        el.addEventListener('click', () => { palette.close(); item.run(); });
+        el.addEventListener('mouseenter', () => { palette.hl = i; palette.renderList(); });
+        wrap.appendChild(el);
+      });
+      if (!palette.items.length) wrap.innerHTML = '<div class="pl-label">没有匹配的指令或节点</div>';
+    },
+  };
+  ML.palette = palette;
+
+  // ================= 一句话生成 =================
+  const gen = (ML.gen = {
+    draft: null,
+    open(prefill) {
+      $('#genOverlay').classList.remove('hidden');
+      const input = $('#genInput');
+      if (prefill) input.value = prefill;
+      gen.refresh();
+      setTimeout(() => input.focus(), 30);
+    },
+    close() { $('#genOverlay').classList.add('hidden'); },
+    isOpen() { return !$('#genOverlay').classList.contains('hidden'); },
+    refresh() {
+      const text = $('#genInput').value.trim() || '帮我梳理 Q3 思维导图工具的产品需求，覆盖调研、痛点、方案和里程碑';
+      const depth = +($('#genDepth').dataset.v || 3);
+      gen.draft = ML.ai.generate(text, depth);
+      // 预览列表
+      const list = $('#genPreviewList');
+      list.innerHTML = '';
+      const rootLi = document.createElement('div');
+      rootLi.className = 'gen-li root';
+      rootLi.innerHTML = `<span class="sq" style="background:#1C1B18"></span><span></span>`;
+      rootLi.lastChild.textContent = gen.draft.text;
+      list.appendChild(rootLi);
+      gen.draft.children.forEach((b, i) => {
+        const color = ML.COLORS[i % ML.COLORS.length];
+        const li = document.createElement('div');
+        li.className = 'gen-li';
+        li.style.paddingLeft = '18px';
+        li.style.color = ML.COLOR_TEXT[color] || color;
+        li.innerHTML = `<span class="sq" style="background:${color}"></span><span></span><span class="cnt">${b.children.length} 项</span>`;
+        li.children[1].textContent = b.text;
+        list.appendChild(li);
+      });
+      // 预览图
+      const svg = $('#genPreviewSvg');
+      const n = gen.draft.children.length;
+      let s = '';
+      gen.draft.children.forEach((b, i) => {
+        const y = 75 + (i - (n - 1) / 2) * (n > 4 ? 26 : 32);
+        const color = ML.COLORS[i % ML.COLORS.length];
+        s += `<path d="M66,75 C88,75 88,${y} 110,${y}" stroke="${color}" stroke-width="2" fill="none" stroke-linecap="round"/>`;
+        s += `<rect x="110" y="${y - 8.5}" width="${60 + (b.text.length % 4) * 8}" height="17" rx="5" fill="${color}40"/>`;
+      });
+      s += `<rect x="14" y="64" width="52" height="22" rx="7" fill="#1C1B18"/>`;
+      svg.innerHTML = s;
+      $('#genMapNote').textContent = ML.countNodes(gen.draft) + ' 个节点 · ' + n + ' 分支';
+      $('#genSaveNote').textContent = '将保存为 ~/Documents/Mind/' + gen.draft.text + '.mind';
+    },
+    accept() {
+      if (!gen.draft) gen.refresh();
+      const doc = ML.newDoc(gen.draft.text, gen.draft, 'Q3');
+      doc.history.unshift({ time: Date.now(), label: '从一句话生成', snapshot: JSON.stringify(gen.draft) });
+      ML.app.docs.push(doc);
+      ML.saveAll();
+      gen.close();
+      ML.openDoc(doc.id);
+      ML.setView('canvas');
+      ML.toast({ msg: '「' + doc.name + '」已写入画布并保存到本机' });
+    },
+  });
+
+  // ================= 快捷键 =================
+  function bindKeys() {
+    document.addEventListener('keydown', e => {
+      // 面板/对话框优先
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        palette.isOpen() ? palette.close() : palette.open();
+        return;
+      }
+      if (palette.isOpen()) {
+        if (e.key === 'Escape') palette.close();
+        else if (e.key === 'ArrowDown') { e.preventDefault(); palette.hl = Math.min(palette.items.length - 1, palette.hl + 1); palette.renderList(); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); palette.hl = Math.max(0, palette.hl - 1); palette.renderList(); }
+        else if (e.key === 'Enter') {
+          const item = palette.items[palette.hl];
+          if (item) { palette.close(); item.run(); }
+        }
+        return;
+      }
+      if (gen.isOpen()) {
+        if (e.key === 'Escape') gen.close();
+        if (e.key === 'Enter' && e.target.id === 'genInput') { gen.refresh(); }
+        return;
+      }
+      if (e.target.tagName === 'INPUT' || e.target.isContentEditable) return;
+
+      const app = ML.app;
+      if (app.view === 'present') {
+        if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); ML.views.presentNext(); }
+        if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); ML.views.presentPrev(); }
+        if (e.key === 'Escape') ML.setView('canvas');
+        return;
+      }
+      if (app.view !== 'canvas') {
+        if (e.key === 'Escape') ML.setView('canvas');
+        return;
+      }
+      // 画布快捷键
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        if (app.inline && app.inline.shown) ML.canvas.acceptInline();
+        else if (app.sel) {
+          const f = ML.findNode(app.doc.root, app.sel);
+          if (f && f.depth > 0) ML.canvas.showInline();
+          else ML.canvas.addChild();
+        }
+        return;
+      }
+      if (e.key === 'Enter' && app.sel) { e.preventDefault(); ML.canvas.addSibling(); return; }
+      if (e.key === 'Insert' && app.sel) { e.preventDefault(); ML.canvas.addChild(); return; }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && app.sel) { e.preventDefault(); ML.canvas.deleteNode(); return; }
+      if (e.key === 'F2' && app.sel) { e.preventDefault(); ML.canvas.editNode(app.sel); return; }
+      if (e.key === 'Escape') {
+        if (app.inline) ML.canvas.dismissInline();
+        else if (app.sel) ML.select(null);
+        return;
+      }
+      if (e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey) { ML.canvas.addSticky(); return; }
+      if (e.key.toLowerCase() === 'c' && !e.ctrlKey && !e.metaKey && app.sel) { ML.panels.newCommentOnSel(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key === '0') { e.preventDefault(); ML.canvas.resetView(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); ML.saveAll(); app.dirty = false; updateSaveChip(); ML.toast({ msg: '已保存到本机' }); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'e') { e.preventDefault(); ML.exportDoc(); return; }
+    });
+  }
+
+  // ================= 启动 =================
+  function boot() {
+    const app = ML.app;
+    app.docs = ML.store.loadDocs();
+    if (!app.docs.length) {
+      app.docs = [ML.sampleDoc()];
+      // 附赠两个示例文档
+      const meeting = ML.newDoc('7/22 团队周会', ML.TEMPLATES[1].make(), '会议');
+      meeting.name = '7/22 团队周会';
+      meeting.root.text = '7/22 团队周会';
+      meeting.updated = Date.now() - 86400e3;
+      const cls = ML.newDoc('认知心理学 第 4 章', ML.TEMPLATES[2].make(), '课程笔记');
+      cls.root.text = '认知心理学 第 4 章';
+      cls.updated = Date.now() - 3 * 86400e3;
+      app.docs.push(meeting, cls);
+      ML.store.saveDocs(app.docs);
+    }
+    const curId = ML.store.getCurrentId();
+    app.doc = app.docs.find(d => d.id === curId) || app.docs[0];
+
+    ML.canvas.init();
+    ML.panels.init();
+    ML.views.initLibrary();
+    ML.views.initSync();
+
+    // 导航
+    document.querySelectorAll('.rail-btn').forEach(btn => {
+      btn.addEventListener('click', () => ML.setView(btn.dataset.view));
+    });
+    // 工具栏
+    $('#btnPalette').addEventListener('click', () => palette.open());
+    $('#btnGen').addEventListener('click', () => gen.open());
+    $('#btnLive').addEventListener('click', () => ML.panels.toggleLive());
+    $('#zoomChip').addEventListener('click', () => ML.canvas.resetView());
+    $('#linkStyleChip').addEventListener('click', () => {
+      const styles = ['手绘', '直线', '折线'];
+      const s = ML.app.settings;
+      s.linkStyle = styles[(styles.indexOf(s.linkStyle) + 1) % styles.length];
+      ML.store.saveSettings(s);
+      $('#linkStyleLabel').textContent = s.linkStyle;
+      ML.render();
+    });
+    $('#linkStyleLabel').textContent = app.settings.linkStyle;
+    document.querySelectorAll('.tool-btn').forEach(b => b.addEventListener('click', () => {
+      document.querySelectorAll('.tool-btn').forEach(x => x.classList.toggle('active', x === b));
+      setTimeout(() => { document.querySelectorAll('.tool-btn').forEach((x, i) => x.classList.toggle('active', i === 0)); }, 400);
+    }));
+    // 指令面板输入
+    $('#paletteInput').addEventListener('input', e => palette.refresh(e.target.value.trim()));
+    $('#paletteOverlay').addEventListener('mousedown', e => { if (e.target.id === 'paletteOverlay') palette.close(); });
+    // 一句话生成
+    $('#genInput').addEventListener('input', () => gen.refresh());
+    $('#genRegen').addEventListener('click', () => gen.refresh());
+    $('#genAccept').addEventListener('click', () => gen.accept());
+    $('#genOverlay').addEventListener('mousedown', e => { if (e.target.id === 'genOverlay') gen.close(); });
+    $('#genDepth').addEventListener('click', () => {
+      const el = $('#genDepth');
+      const v = (+el.dataset.v % 4) + 2; // 2..5 循环: 3->4->5->2
+      el.dataset.v = v > 5 ? 2 : v;
+      el.textContent = '深度 ' + el.dataset.v + ' 层';
+      gen.refresh();
+    });
+    $('#pbNext').addEventListener('click', () => ML.views.presentNext());
+    $('#pbPrev').addEventListener('click', () => ML.views.presentPrev());
+    $('#pbScript').addEventListener('click', () => {
+      const s = ML.ai.summarize(ML.app.doc);
+      alert('AI 讲稿（示例）：\n\n' + s.lead + '\n' + s.items.map((it, i) => (i + 1) + '. ' + it.title + '：' + it.sub).join('\n'));
+    });
+
+    bindKeys();
+
+    const urlView = new URLSearchParams(location.search).get('view');
+    ML.setView(VIEW_ORDER.includes(urlView) || urlView === 'sync' ? urlView : 'canvas');
+    ML.canvas.resetView();
+    ML.panels.refreshSideOutline();
+    updateSaveChip();
+    updateTitlebar();
+    // 默认打开协作面板（与设计稿一致）
+    ML.panels.togglePanel(true);
+
+    ML.bootMs = Math.round(performance.now() - t0);
+    setTimeout(() => ML.toast({ msg: '欢迎使用 MindLocal — 全部数据只存在本机', ava: 'M', avaColor: '#16806B' }), 600);
+
+    window.addEventListener('resize', () => { if (ML.app.view === 'canvas') ML.render(); });
+  }
+
+  document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', boot) : boot();
+})();

@@ -1,0 +1,9 @@
+{
+  "name": "mindlocal",
+  "version": "1.0.0",
+  "description": "MindLocal — 本地优先的 AI 思维导图（根据 MindLocal 思维导图 v2 设计稿实现）",
+  "scripts": {
+    "start": "node serve.js"
+  },
+  "private": true
+}

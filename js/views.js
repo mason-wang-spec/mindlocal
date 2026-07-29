@@ -1,0 +1,396 @@
+/* MindLocal — 其余视图：大纲、演示、文件库、模板、MCP、同步设置 */
+(function () {
+  'use strict';
+  const ML = window.ML;
+  const $ = s => document.querySelector(s);
+  const vw = (ML.views = {});
+
+  // ================= 大纲视图 =================
+  vw.renderOutline = function () {
+    const doc = ML.app.doc;
+    const list = $('#outlineList');
+    list.innerHTML = '';
+    const rows = [];
+    ML.walk(doc.root, (node, depth) => {
+      rows.push({ node, depth });
+    });
+    rows.forEach(({ node, depth }, ri) => {
+      const row = document.createElement('div');
+      row.className = 'ol-row ' + (depth === 0 ? 'ol-d0' : depth === 1 ? 'ol-d1' : 'ol-dn');
+      row.style.paddingLeft = (12 + depth * 26) + 'px';
+      const color = depth === 0 ? '#1C1B18' : (ML.branchColor(doc, node.id) || '#C6BFB1');
+      const sq = document.createElement('span');
+      sq.className = 'sq';
+      if (depth <= 1) sq.style.background = color;
+      row.appendChild(sq);
+      const input = document.createElement('input');
+      input.value = node.text;
+      row.appendChild(input);
+      if (depth === 1 && node.collapsed && node.children.length) {
+        const hint = document.createElement('span');
+        hint.style.cssText = 'font:400 11px/1 var(--sans);color:#8A857A;white-space:nowrap';
+        hint.textContent = node.children.length + ' 项已折叠';
+        row.appendChild(hint);
+      }
+      input.addEventListener('focus', () => { row.classList.add('focus'); ML.app.sel = node.id; });
+      input.addEventListener('blur', () => {
+        row.classList.remove('focus');
+        const t = input.value.trim();
+        if (t && t !== node.text) { node.text = t; ML.commit('大纲编辑', { skipRender: true }); }
+      });
+      input.addEventListener('keydown', e => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          input.blur();
+          const f = ML.findNode(doc.root, node.id);
+          if (f && f.parent) {
+            const nn = ML.node('新条目');
+            f.parent.children.splice(f.parent.children.indexOf(node) + 1, 0, nn);
+            ML.app.sel = nn.id;
+          } else {
+            const nn = ML.node('新分支');
+            doc.root.children.push(nn);
+            ML.app.sel = nn.id;
+          }
+          ML.commit('大纲新增条目', { skipRender: true });
+          vw.renderOutline();
+          focusRowById(ML.app.sel);
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          input.blur();
+          const f = ML.findNode(doc.root, node.id);
+          if (!f || !f.parent) return;
+          const sibs = f.parent.children;
+          const idx = sibs.indexOf(node);
+          if (e.shiftKey) {
+            // 反缩进：升级为父节点的兄弟
+            const gp = ML.findNode(doc.root, f.parent.id);
+            if (gp && gp.parent) {
+              sibs.splice(idx, 1);
+              gp.parent.children.splice(gp.parent.children.indexOf(f.parent) + 1, 0, node);
+            }
+          } else {
+            // 缩进：变成上一个兄弟的子节点
+            if (idx > 0) {
+              const prev = sibs[idx - 1];
+              sibs.splice(idx, 1);
+              prev.collapsed = false;
+              prev.children.push(node);
+            }
+          }
+          ML.commit('大纲调整层级', { skipRender: true });
+          vw.renderOutline();
+          focusRowById(node.id);
+        } else if (e.key === 'Backspace' && !input.value) {
+          e.preventDefault();
+          const f = ML.findNode(doc.root, node.id);
+          if (f && f.parent && !node.children.length) {
+            f.parent.children = f.parent.children.filter(c => c.id !== node.id);
+            ML.commit('大纲删除条目', { skipRender: true });
+            vw.renderOutline();
+          }
+        } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          // AI 补下一层
+          e.preventDefault();
+          const sugg = ML.ai.suggestChildren(node);
+          sugg.forEach(t => node.children.push(ML.node(t)));
+          node.collapsed = false;
+          ML.commit('AI 补全下一层', { skipRender: true });
+          vw.renderOutline();
+          ML.toast({ msg: 'AI 已为「' + node.text + '」补全 ' + sugg.length + ' 项' });
+        }
+      });
+      list.appendChild(row);
+      row.dataset.id = node.id;
+      void ri;
+    });
+  };
+  function focusRowById(id) {
+    const row = document.querySelector(`.ol-row[data-id="${id}"] input`);
+    if (row) { row.focus(); row.select(); }
+  }
+
+  // ================= 演示视图 =================
+  let slideIdx = 0;
+  vw.renderPresent = function () {
+    const doc = ML.app.doc;
+    const slides = buildSlides(doc);
+    if (slideIdx >= slides.length) slideIdx = 0;
+    const s = slides[slideIdx];
+    const stage = $('#presentStage');
+    stage.innerHTML = `
+      <div class="ps-kicker"><span class="ps-tick" style="background:${s.color}"></span><span class="ps-crumb"></span></div>
+      <div class="ps-title"></div>
+      <div class="ps-items">${s.items.map((it, i) => `
+        <div class="ps-item" style="animation-delay:${i * 0.08}s"><span class="ps-idx">${String(i + 1).padStart(2, '0')}</span><div><div class="ps-item-t"></div>${it.sub ? '<div class="ps-item-s"></div>' : ''}</div></div>`).join('')}
+      </div>`;
+    stage.querySelector('.ps-crumb').textContent = s.crumb;
+    stage.querySelector('.ps-title').textContent = s.title;
+    const tEls = stage.querySelectorAll('.ps-item-t'), sEls = stage.querySelectorAll('.ps-item-s');
+    let si = 0;
+    s.items.forEach((it, i) => { tEls[i].textContent = it.title; if (it.sub) { sEls[si++].textContent = it.sub; } });
+    $('#pbCount').textContent = (slideIdx + 1) + ' / ' + slides.length;
+  };
+  function buildSlides(doc) {
+    const slides = [{
+      color: '#FFFDF8',
+      crumb: '概览',
+      title: doc.root.text,
+      items: doc.root.children.map(b => ({ title: b.text, sub: (ML.countNodes(b) - 1) + ' 个节点' })),
+    }];
+    doc.root.children.forEach((b, i) => {
+      slides.push({
+        color: b.color || ML.COLORS[i % ML.COLORS.length],
+        crumb: doc.root.text + ' · 分支 ' + (i + 1) + '/' + doc.root.children.length,
+        title: b.text,
+        items: b.children.length ? b.children.map(c => ({
+          title: c.text,
+          sub: c.children.length ? c.children.map(x => x.text).join(' · ') : '',
+        })) : [{ title: '（此分支暂无内容）', sub: '' }],
+      });
+    });
+    return slides;
+  }
+  vw.presentNext = function () { slideIdx++; vw.renderPresent(); };
+  vw.presentPrev = function () { slideIdx = Math.max(0, slideIdx - 1); vw.renderPresent(); };
+  vw.presentReset = function () { slideIdx = 0; };
+
+  // ================= 文件库 =================
+  let libFolder = null; // null = 全部
+  let libQuery = '';
+  vw.renderLibrary = function () {
+    const app = ML.app;
+    // 文件夹树
+    const folders = {};
+    app.docs.forEach(d => { folders[d.folder || '未分类'] = (folders[d.folder || '未分类'] || 0) + 1; });
+    const tree = $('#libTree');
+    tree.innerHTML = '';
+    const mkFolder = (name, cnt, active, indent) => {
+      const el = document.createElement('div');
+      el.className = 'lib-item' + (active ? ' active' : '');
+      if (indent) el.style.paddingLeft = indent + 'px';
+      el.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${active ? '#3D4FB8' : '#8A857A'}" stroke-width="1.8" stroke-linecap="round"><path d="M4 7.5A2 2 0 016 5.5h3.6l1.8 2.2H18a2 2 0 012 2v7.3a2 2 0 01-2 2H6a2 2 0 01-2-2z"/></svg><span></span>${cnt != null ? `<span class="cnt">${cnt}</span>` : ''}`;
+      el.querySelector('span').textContent = name;
+      return el;
+    };
+    const all = mkFolder('Mind（全部）', app.docs.length, libFolder === null, 0);
+    all.addEventListener('click', () => { libFolder = null; vw.renderLibrary(); });
+    tree.appendChild(all);
+    Object.keys(folders).sort().forEach(f => {
+      const el = mkFolder(f, folders[f], libFolder === f, 24);
+      el.addEventListener('click', () => { libFolder = f; vw.renderLibrary(); });
+      tree.appendChild(el);
+    });
+    const bytes = JSON.stringify(app.docs).length;
+    $('#libDisk').textContent = `本地 · ${app.docs.length} 个 .mind · ${(bytes / 1024).toFixed(0)} KB`;
+    $('#libPath').textContent = '~/Documents/Mind' + (libFolder ? '/' + libFolder : '');
+
+    // 文档网格
+    const grid = $('#libGrid');
+    grid.innerHTML = '';
+    let docs = app.docs.filter(d => !libFolder || d.folder === libFolder);
+    if (libQuery) {
+      const q = libQuery.toLowerCase();
+      docs = docs.filter(d => {
+        let hit = d.name.toLowerCase().includes(q);
+        if (!hit) ML.walk(d.root, n => { if (n.text.toLowerCase().includes(q)) { hit = true; return false; } });
+        return hit;
+      });
+    }
+    docs.sort((a, b) => b.updated - a.updated);
+    docs.forEach(d => {
+      const card = document.createElement('div');
+      card.className = 'lib-card' + (d.id === app.doc.id ? ' current' : '');
+      card.innerHTML = `<div class="lib-thumb">${thumbSvg(d)}</div>
+        <div class="lib-info"><div class="lib-name"></div>
+        <div class="lib-meta"><span class="dot-g2"></span><span>${ML.fmtAgo(d.updated)} · 本地</span></div></div>
+        <span class="lib-del" title="删除"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg></span>`;
+      card.querySelector('.lib-name').textContent = d.name;
+      card.addEventListener('click', e => {
+        if (e.target.closest('.lib-del')) return;
+        ML.openDoc(d.id);
+        ML.setView('canvas');
+      });
+      card.querySelector('.lib-del').addEventListener('click', () => {
+        if (!confirm('删除「' + d.name + '」？此操作不可恢复。')) return;
+        ML.deleteDoc(d.id);
+        vw.renderLibrary();
+      });
+      grid.appendChild(card);
+    });
+    if (!docs.length) {
+      grid.innerHTML = '<div style="grid-column:1/-1;font:400 13px/1.6 var(--sans);color:#9A9488;padding:30px;text-align:center">没有找到文档。点右上角「新建 · 一句话生成」开始。</div>';
+    }
+  };
+
+  function thumbSvg(doc) {
+    // 迷你缩略图：根 + 一级分支
+    const branches = doc.root.children.slice(0, 4);
+    const cy = 52;
+    let s = `<svg width="100%" height="104" viewBox="0 0 220 104" fill="none" stroke-linecap="round">`;
+    branches.forEach((b, i) => {
+      const n = branches.length;
+      const y = cy + (i - (n - 1) / 2) * (n > 3 ? 21 : 26);
+      const color = b.color || ML.COLORS[i % ML.COLORS.length];
+      s += `<path d="M52,${cy} C70,${cy} 70,${y} 88,${y}" stroke="${color}" stroke-width="2"/>`;
+      s += `<rect x="88" y="${y - 7}" width="${40 + (b.text.length % 3) * 10}" height="14" rx="4" fill="${color}40"/>`;
+    });
+    s += `<rect x="14" y="${cy - 8}" width="38" height="16" rx="5" fill="#1C1B18"/></svg>`;
+    return s;
+  }
+
+  vw.initLibrary = function () {
+    $('#libSearch').addEventListener('input', e => { libQuery = e.target.value.trim(); vw.renderLibrary(); });
+    $('#btnLibNew').addEventListener('click', () => ML.gen.open());
+    $('#btnImport').addEventListener('click', () => $('#fileImport').click());
+    $('#fileImport').addEventListener('change', e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const data = JSON.parse(reader.result);
+          if (!data.root || !data.root.text) throw new Error('不是有效的 .mind 文件');
+          const doc = Object.assign(ML.newDoc(data.name || file.name.replace(/\.(mind|json)$/, '')), data);
+          doc.id = ML.uid();
+          ML.app.docs.push(doc);
+          ML.saveAll();
+          ML.openDoc(doc.id);
+          ML.setView('canvas');
+          ML.toast({ msg: '已导入「' + doc.name + '」' });
+        } catch (err) { alert('导入失败：' + err.message); }
+      };
+      reader.readAsText(file);
+      e.target.value = '';
+    });
+  };
+
+  // ================= 模板 =================
+  vw.renderTemplates = function () {
+    const grid = $('#tplGrid');
+    grid.innerHTML = '';
+    ML.TEMPLATES.forEach(t => {
+      const card = document.createElement('div');
+      card.className = 'tpl-card';
+      card.innerHTML = tplThumb(t) + `<div><div class="tpl-name">${t.name}</div><div class="tpl-desc">${t.desc}</div></div>`;
+      card.addEventListener('click', () => {
+        const root = t.make();
+        const doc = ML.newDoc(root.text, root, '模板');
+        ML.app.docs.push(doc);
+        ML.saveAll();
+        ML.openDoc(doc.id);
+        ML.setView('canvas');
+        ML.toast({ msg: '已从「' + t.name + '」模板创建' });
+      });
+      grid.appendChild(card);
+    });
+    const blank = document.createElement('div');
+    blank.className = 'tpl-card tpl-blank';
+    blank.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#6E6A60" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><div class="tpl-name">空白画布</div>`;
+    blank.addEventListener('click', () => {
+      const doc = ML.newDoc('未命名', ML.node('中心主题'), '未分类');
+      ML.app.docs.push(doc);
+      ML.saveAll();
+      ML.openDoc(doc.id);
+      ML.setView('canvas');
+    });
+    grid.appendChild(blank);
+  };
+  function tplThumb(t) {
+    const c = t.color;
+    return `<svg width="100%" height="96" viewBox="0 0 300 96" fill="none" stroke-linecap="round">
+      <path d="M60,48 C90,48 90,20 120,20M60,48 C90,48 90,48 120,48M60,48 C90,48 90,76 120,76" stroke="${c}" stroke-width="2.2"/>
+      <rect x="16" y="38" width="44" height="20" rx="6" fill="#1C1B18"/>
+      <rect x="120" y="12" width="72" height="16" rx="5" fill="${c}38"/>
+      <rect x="120" y="40" width="88" height="16" rx="5" fill="${c}38"/>
+      <rect x="120" y="68" width="64" height="16" rx="5" fill="${c}38"/></svg>`;
+  }
+
+  // ================= MCP =================
+  const MCP_SERVERS = [
+    { key: 'filesystem', name: '本地文件 · filesystem', desc: '~/Documents/Mind · 只读', icon: 'fs', color: '#16806B' },
+    { key: 'linear', name: 'Linear', desc: 'issue 查询 · 3 个工具', icon: 'L', color: '#3D4FB8' },
+    { key: 'notion', name: 'Notion', desc: '会议记录、文档搜索 · 4 个工具', icon: 'N', color: '#1C1B18' },
+    { key: 'github', name: 'GitHub', desc: '未授权', icon: 'G', color: '#8A857A' },
+  ];
+  vw.renderMcp = function () {
+    const s = ML.app.settings;
+    const list = $('#mcpList');
+    list.innerHTML = '';
+    MCP_SERVERS.forEach(m => {
+      const on = !!s.mcp[m.key];
+      const card = document.createElement('div');
+      card.className = 'mcp-card' + (on ? '' : ' off');
+      const iconHtml = m.icon === 'fs'
+        ? `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7.5A2 2 0 016 5.5h3.6l1.8 2.2H18a2 2 0 012 2v7.3a2 2 0 01-2 2H6a2 2 0 01-2-2z"/></svg>`
+        : m.icon;
+      card.innerHTML = `
+        <span class="mcp-icon" style="background:${m.color}1A;color:${m.color}">${iconHtml}</span>
+        <div class="flex1" style="min-width:0"><div class="mcp-name">${m.name}</div><div class="mcp-desc">${on ? m.desc : '未启用'}</div></div>
+        ${on ? '<span class="mcp-status">已连接</span>' : ''}
+        <button class="switch switch-s ${on ? 'on' : ''}"><span class="knob"></span></button>`;
+      card.querySelector('.switch').addEventListener('click', () => {
+        s.mcp[m.key] = !s.mcp[m.key];
+        ML.store.saveSettings(s);
+        vw.renderMcp();
+        ML.toast({ msg: m.name + (s.mcp[m.key] ? ' 已连接' : ' 已断开') });
+      });
+      list.appendChild(card);
+    });
+    const principle = document.createElement('div');
+    principle.className = 'mcp-principle';
+    principle.innerHTML = `<div class="mcp-principle-t">权限原则</div><div class="mcp-principle-d">每次调用都会在画布上留下来源标记；写操作需要单独确认；断网时 MCP 全部降级，导图仍可编辑。</div>`;
+    list.appendChild(principle);
+
+    const calls = $('#mcpCallList');
+    calls.innerHTML = [
+      { t: 'linear.search("同步 卡顿")', m: '12:03 · 12 条 · 210ms', ok: true },
+      { t: 'notion.getPage("7/22 周会")', m: '12:03 · 1 页 · 340ms', ok: true },
+      { t: 'fs.read("访谈记录/*.md")', m: '12:02 · 3 个文件 · 8ms', ok: true },
+      { t: 'github.listPRs — 已拒绝', m: '11:58 · 未授权', ok: false },
+    ].map(c => `<div class="mcp-call${c.ok ? '' : ' denied'}"><span class="cdot"></span><div><div class="mcp-call-t">${c.t}</div><div class="mcp-call-m">${c.m}</div></div></div>`).join('');
+    $('#btnAddMcp').onclick = () => ML.toast({ msg: '示例版本：MCP 服务器列表为内置演示' });
+  };
+
+  // ================= 同步设置 =================
+  vw.initSync = function () {
+    const s = ML.app.settings;
+    const sw = $('#swCloud');
+    const syncCloudUi = () => {
+      sw.classList.toggle('on', s.cloud);
+      $('#tbCloudChip').classList.toggle('on', s.cloud);
+      $('#tbCloudText').textContent = s.cloud ? '云同步已开启' : '云同步已关闭';
+    };
+    sw.addEventListener('click', () => { s.cloud = !s.cloud; ML.store.saveSettings(s); syncCloudUi(); ML.toast({ msg: s.cloud ? '云同步已开启（演示：仅本地标记）' : '云同步已关闭' }); });
+    syncCloudUi();
+
+    document.querySelectorAll('#segAi .seg-item').forEach(el => {
+      el.classList.toggle('active', el.dataset.v === s.aiMode);
+      el.addEventListener('click', () => {
+        s.aiMode = el.dataset.v;
+        ML.store.saveSettings(s);
+        document.querySelectorAll('#segAi .seg-item').forEach(x => x.classList.toggle('active', x === el));
+      });
+    });
+
+    $('#btnExportAll').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(ML.app.docs, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'mindlocal-backup.json';
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+    $('#btnClearHist').addEventListener('click', () => {
+      ML.app.doc.history = [];
+      ML.commit('清空版本历史', { skipHistory: true });
+      vw.renderSync();
+    });
+  };
+  vw.renderSync = function () {
+    $('#histStat').textContent = '保留 20 步 · 当前 ' + ML.app.doc.history.length + ' 条';
+    $('#statNodes').textContent = ML.countNodes(ML.app.doc.root);
+    if (ML.bootMs) $('#statBoot').textContent = (ML.bootMs / 1000).toFixed(1) + 's';
+  };
+})();
