@@ -64,8 +64,8 @@
     },
     saveDocs(docs) { localStorage.setItem(LS_DOCS, JSON.stringify(docs)); },
     loadSettings() {
-      try { return Object.assign({ cloud: false, aiMode: 'local-first', linkStyle: '手绘', mcp: { filesystem: true, linear: true, notion: true, github: false } }, JSON.parse(localStorage.getItem(LS_SET) || '{}')); }
-      catch (e) { return { cloud: false, aiMode: 'local-first', linkStyle: '手绘', mcp: { filesystem: true, linear: true, notion: true, github: false } }; }
+      try { return Object.assign({ cloud: false, linkStyle: '手绘', mcp: { filesystem: true, linear: true, notion: true, github: false } }, JSON.parse(localStorage.getItem(LS_SET) || '{}')); }
+      catch (e) { return { cloud: false, linkStyle: '手绘', mcp: { filesystem: true, linear: true, notion: true, github: false } }; }
     },
     saveSettings(s) { localStorage.setItem(LS_SET, JSON.stringify(s)); },
     getCurrentId() { return localStorage.getItem(LS_CUR); },
