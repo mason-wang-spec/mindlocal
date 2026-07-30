@@ -179,13 +179,24 @@
     if (!app.sel) return;
     const found = ML.findNode(app.doc.root, app.sel);
     if (!found || found.depth === 0) return;
-    app.inline = { nodeId: app.sel, suggestions: ML.ai.suggestChildren(found.node), shown: true };
+    if (app.inline && app.inline.loading && app.inline.nodeId === app.sel) return;
+    // 真实模型要等 1-2s，先渲染占位气泡，别让画布看起来没反应
+    const nodeId = app.sel;
+    app.inline = { nodeId, suggestions: ['正在生成…', '正在生成…'], shown: true, loading: true };
     cv.render();
+    ML.ai.suggestChildren(found.node, app.doc).then(sugg => {
+      if (!app.inline || app.inline.nodeId !== nodeId) return;   // 用户已经切走了
+      app.inline = { nodeId, suggestions: sugg, shown: true };
+      cv.render();
+    }).catch(err => {
+      if (app.inline && app.inline.nodeId === nodeId) { app.inline = null; cv.render(); }
+      ML.toast({ msg: 'AI 续写失败：' + (err.message || err) });
+    });
   };
 
   cv.acceptInline = function (only) {
     const app = ML.app;
-    if (!app.inline || !app.inline.shown) return;
+    if (!app.inline || !app.inline.shown || app.inline.loading) return;
     const found = ML.findNode(app.doc.root, app.inline.nodeId);
     if (found) {
       const texts = only || app.inline.suggestions;
@@ -205,67 +216,168 @@
     el.addEventListener('mousedown', e => {
       if (editing) return;
       e.stopPropagation();
+      // 注意：ML.select 会整层重渲染，el 随即失效 —— 拖拽里必须重新取元素
       if (ML.app.sel !== node.id) { ML.select(node.id); }
-      startNodeDrag(e, el, node, depth);
+      startNodeDrag(e, node, depth);
     });
     el.addEventListener('dblclick', e => { e.stopPropagation(); cv.editNode(node.id); });
   }
 
-  // 拖拽：移到另一个节点上 → 变为其子节点；垂直小幅拖动兄弟间重排
-  function startNodeDrag(e, el, node, depth) {
-    if (depth === 0) return;
+  const nodeEl = id => nodeLayer.querySelector(`.mm-node[data-id="${id}"]`);
+
+  /** 判断落点意图：挂成子节点 / 插到兄弟前后 / 拖到空白升为顶层分支 */
+  function dropTarget(ev, dragId) {
+    const pt = clientToStage(ev.clientX, ev.clientY);
+    if (!lastLayout) return null;
+    const doc = ML.app.doc;
+    const self = ML.findNode(doc.root, dragId);
+    if (!self) return null;
+
+    // 拖动节点的整棵子树都不能当落点
+    const banned = new Set();
+    ML.walk(self.node, nd => { banned.add(nd.id); });
+
+    let hit = null, overBanned = false;
+    const pad = 6;   // 稍微放宽命中范围，别让用户像穿针
+    ML.walk(doc.root, (nd, d, parent) => {
+      const p = lastLayout.positions.get(nd.id);
+      if (!p) return;
+      if (!(pt.x >= p.x - pad && pt.x <= p.x + p.w + pad && pt.y >= p.y - pad && pt.y <= p.y + p.h + pad)) return;
+      if (banned.has(nd.id)) { overBanned = true; hit = null; return; }
+      hit = { node: nd, parent, depth: d, box: p };
+    });
+
+    // 停在自己或自己的后代上 = 非法，明确不给落点，别悄悄变成「升为顶层」
+    if (overBanned && !hit) return null;
+    if (!hit) return { kind: 'root' };                       // 空白处 → 升为顶层分支
+    if (hit.depth === 0) return { kind: 'child', node: hit.node, box: hit.box };
+    // 上下边缘 = 兄弟排序，中间 = 挂成子节点
+    const edge = Math.min(12, hit.box.h * 0.34);
+    if (pt.y < hit.box.y + edge) return { kind: 'before', node: hit.node, parent: hit.parent, box: hit.box };
+    if (pt.y > hit.box.y + hit.box.h - edge) return { kind: 'after', node: hit.node, parent: hit.parent, box: hit.box };
+    return { kind: 'child', node: hit.node, box: hit.box };
+  }
+
+  function clearDropUi() {
+    nodeLayer.querySelectorAll('.drop-into').forEach(n => n.classList.remove('drop-into'));
+    nodeLayer.querySelectorAll('.drop-line').forEach(n => n.remove());
+    wrap.classList.remove('drop-root');
+  }
+
+  function paintDropUi(t) {
+    clearDropUi();
+    if (!t) return;
+    if (t.kind === 'root') { wrap.classList.add('drop-root'); return; }
+    if (t.kind === 'child') { const el = nodeEl(t.node.id); if (el) el.classList.add('drop-into'); return; }
+    const line = document.createElement('div');
+    line.className = 'drop-line';
+    line.style.left = t.box.x + 'px';
+    line.style.width = Math.max(t.box.w, 60) + 'px';
+    line.style.top = (t.kind === 'before' ? t.box.y - 3 : t.box.y + t.box.h + 1) + 'px';
+    nodeLayer.appendChild(line);
+  }
+
+  const dropHint = t => !t ? ''
+    : t.kind === 'root' ? '松手：升为顶层分支'
+      : t.kind === 'child' ? '松手：挂到「' + t.node.text.slice(0, 10) + '」下'
+        : '松手：排到「' + t.node.text.slice(0, 10) + '」' + (t.kind === 'before' ? '前面' : '后面');
+
+  /** 拖拽：挂子节点 / 兄弟重排 / 拖到空白升为顶层 */
+  function startNodeDrag(e, node, depth) {
+    if (depth === 0) return;                                   // 根节点不参与拖拽
     const startX = e.clientX, startY = e.clientY;
-    let dragging = false, ghost = null;
+    let dragging = false, ghost = null, hint = null, target = null;
+
     const move = ev => {
-      if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 6) {
+      if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 5) {
         dragging = true;
-        ghost = el.cloneNode(true);
+        const src = nodeEl(node.id);                           // 重渲染之后重新取
+        if (!src) { cleanup(); return; }
+        ghost = src.cloneNode(true);
         ghost.classList.add('drag');
+        ghost.classList.remove('selected');
         ghost.style.pointerEvents = 'none';
         ghost.style.zIndex = 50;
         nodeLayer.appendChild(ghost);
-        el.style.opacity = .35;
+        src.classList.add('dragging');
+        hint = document.createElement('div');
+        hint.className = 'drop-hint';
+        nodeLayer.appendChild(hint);
+        wrap.classList.add('dragging-node');
       }
-      if (dragging) {
-        const pt = clientToStage(ev.clientX, ev.clientY);
-        ghost.style.left = (pt.x + 8) + 'px';
-        ghost.style.top = (pt.y + 8) + 'px';
-        // 高亮目标
-        nodeLayer.querySelectorAll('.mm-node').forEach(nd => nd.style.outline = nd.classList.contains('selected') ? '' : '');
-        const target = hitNode(ev, node.id);
-        nodeLayer.querySelectorAll('.mm-node').forEach(nd => { if (nd.dataset.id !== node.id) nd.style.boxShadow = ''; });
-        if (target) {
-          const tEl = nodeLayer.querySelector(`.mm-node[data-id="${target.id}"]`);
-          if (tEl) tEl.style.boxShadow = '0 0 0 3px rgba(22,128,107,.35)';
-        }
-      }
+      if (!dragging) return;
+      const pt = clientToStage(ev.clientX, ev.clientY);
+      ghost.style.left = (pt.x + 10) + 'px';
+      ghost.style.top = (pt.y + 10) + 'px';
+      target = dropTarget(ev, node.id);
+      paintDropUi(target);
+      const text = dropHint(target);
+      hint.textContent = text;
+      hint.classList.toggle('hidden', !text);
+      hint.style.left = (pt.x + 10) + 'px';
+      hint.style.top = (pt.y - 20) + 'px';
     };
-    const up = ev => {
+
+    function cleanup() {
       document.removeEventListener('mousemove', move);
       document.removeEventListener('mouseup', up);
-      if (!dragging) return;
-      el.style.opacity = '';
       if (ghost) ghost.remove();
-      const target = hitNode(ev, node.id);
-      if (target) {
-        // 不能移动到自己的后代
-        let bad = false;
-        ML.walk(node, nd => { if (nd.id === target.id) { bad = true; return false; } });
-        if (!bad) {
-          const from = ML.findNode(ML.app.doc.root, node.id);
-          if (from && from.parent) {
-            from.parent.children = from.parent.children.filter(c => c.id !== node.id);
-            target.collapsed = false;
-            target.children.push(node);
-            ML.commit('移动节点「' + node.text + '」');
-            return;
-          }
-        }
-      }
+      if (hint) hint.remove();
+      clearDropUi();
+      wrap.classList.remove('dragging-node');
+      const src = nodeEl(node.id);
+      if (src) src.classList.remove('dragging');
+    }
+
+    const up = ev => {
+      const wasDragging = dragging;
+      if (wasDragging) target = dropTarget(ev, node.id);
+      cleanup();
+      if (!wasDragging) return;
+      if (applyDrop(node, target)) return;                     // applyDrop 内部会 commit
       cv.render();
     };
+
     document.addEventListener('mousemove', move);
     document.addEventListener('mouseup', up);
+  }
+
+  /** 真正改树；返回 true 表示已提交 */
+  function applyDrop(node, t) {
+    if (!t) return false;
+    const doc = ML.app.doc;
+    const from = ML.findNode(doc.root, node.id);
+    if (!from || !from.parent) return false;
+
+    let newParent, index = -1, label;
+    if (t.kind === 'root') {
+      if (from.parent === doc.root) return false;              // 已经是顶层分支，别白提交一次历史
+      newParent = doc.root;
+      label = '「' + node.text + '」升为顶层分支';
+    } else if (t.kind === 'child') {
+      if (t.node.id === from.parent.id) return false;          // 拖回原父级 = 没动
+      newParent = t.node;
+      t.node.collapsed = false;
+      label = '移动「' + node.text + '」到「' + t.node.text + '」下';
+    } else {
+      newParent = t.parent;
+      if (!newParent) return false;
+      label = '重排「' + node.text + '」';
+    }
+
+    // 先摘下来，再算插入位置，避免同父级重排时下标错位
+    from.parent.children = from.parent.children.filter(c => c.id !== node.id);
+    if (t.kind === 'before' || t.kind === 'after') {
+      const at = newParent.children.findIndex(c => c.id === t.node.id);
+      index = at < 0 ? newParent.children.length : at + (t.kind === 'after' ? 1 : 0);
+    }
+    if (index >= 0) newParent.children.splice(index, 0, node);
+    else newParent.children.push(node);
+    newParent.collapsed = false;
+
+    ML.commit(label);
+    ML.toast({ msg: label });
+    return true;
   }
 
   function hitNode(ev, excludeId) {
@@ -313,8 +425,9 @@
 
   // ================= 结构操作 =================
   cv.addChild = function (id) {
-    const found = ML.findNode(ML.app.doc.root, id || ML.app.sel);
-    if (!found) return;
+    // 没选中任何节点时挂到根节点上，别让「+」按钮点了没反应
+    const found = ML.findNode(ML.app.doc.root, id || ML.app.sel) || { node: ML.app.doc.root };
+    if (!found.node) return;
     const nn = ML.node('新节点');
     found.node.collapsed = false;
     found.node.children.push(nn);
@@ -324,7 +437,7 @@
   };
   cv.addSibling = function (id) {
     const found = ML.findNode(ML.app.doc.root, id || ML.app.sel);
-    if (!found) return;
+    if (!found) { cv.addChild(ML.app.doc.root.id); return; }
     if (!found.parent) { cv.addChild(found.node.id); return; }
     const nn = ML.node('新节点');
     const idx = found.parent.children.indexOf(found.node);

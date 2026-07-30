@@ -1,3 +1,7 @@
 .claude/
 node_modules/
 *.log
+
+# 本地密钥，绝不入库
+.env.local
+.env

@@ -159,9 +159,11 @@
     body.scrollTop = body.scrollHeight;
   }
 
-  function sourcesChips() {
+  function sourcesChips(result) {
     const s = ML.app.settings.mcp;
     const out = [];
+    // 第一枚 chip 是真实的：这条回答到底谁生成的
+    if (result && result.source) out.push(result.source);
     if (s.filesystem) out.push('读取本地文件 3 个');
     if (s.linear) out.push('MCP · Linear 查询 12 个 issue');
     if (s.notion) out.push('MCP · Notion 会议记录');
@@ -171,17 +173,21 @@
   function runAi(userText, fn) {
     const app = ML.app;
     app.chat.push({ role: 'user', text: userText });
-    app.chat.push({ role: 'thinking' });
+    const placeholder = { role: 'thinking' };
+    app.chat.push(placeholder);
     pn.togglePanel(true);
     pn.switchTab('ai');
     pn.renderPanel();
-    setTimeout(() => {
-      app.chat.pop();
-      let result;
-      try { result = fn(); } catch (e) { result = { lead: '处理失败：' + e.message, items: [] }; }
-      app.chat.push({ role: 'ai', result, sources: sourcesChips() });
+    // 真实模型是异步的，期间用户可能继续发消息 —— 按引用移除占位符，别用 pop()
+    return Promise.resolve().then(fn).then(
+      result => result,
+      e => ({ lead: '处理失败：' + (e && e.message ? e.message : e), items: [] })
+    ).then(result => {
+      const i = app.chat.indexOf(placeholder);
+      if (i >= 0) app.chat.splice(i, 1);
+      app.chat.push({ role: 'ai', result, sources: sourcesChips(result) });
       pn.renderPanel();
-    }, 500 + Math.random() * 400);
+    });
   }
   pn.runAi = runAi;
 
@@ -390,7 +396,19 @@
   };
 
   // ================= 实时听记 =================
-  let liveTimer = null, liveSec = 0, liveIdx = 0, liveNodeIdx = 0, livePaused = false;
+  // 语音识别用浏览器自带的 SpeechRecognition（Chrome/Edge/Safari 内置，本身就是云服务），
+  // 不装任何本地模型；转写文本再交给 MiniMax-M3 抽成节点。
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  let liveTimer = null, liveSec = 0, livePaused = false;
+  let rec = null;              // SpeechRecognition 实例
+  let recBuf = [];             // 已定稿、尚未送给模型的句子
+  let liveWritten = [];        // 已写入画布的节点，用于渲染标签
+  let extracting = false;      // 防止抽取请求叠加
+  let lastExtractSec = 0;
+  let asrOn = false;           // 识别是否真的在跑
+  let asrError = '';           // 跑不起来的原因，直接显示给用户
+
   pn.toggleLive = function () {
     const app = ML.app;
     app.live = !app.live;
@@ -401,16 +419,175 @@
     if (app.live) startLive(); else stopLive();
   };
 
+  function liveStatusText() {
+    if (asrError) return asrError;
+    const brain = ML.ai.engine.ready ? ML.ai.engine.model : 'AI 未连接';
+    return (asrOn ? '浏览器语音识别' : '正在启动识别…') + ' + ' + brain;
+  }
+
   function startLive() {
-    liveSec = 0; liveIdx = 0; liveNodeIdx = 0; livePaused = false;
+    liveSec = 0; livePaused = false;
+    recBuf = []; liveWritten = []; extracting = false; lastExtractSec = 0;
+    asrOn = false; asrError = '';
     $('#liveLines').innerHTML = '';
     $('#liveTags').innerHTML = '';
     $('#liveGenText').textContent = '边听边生成 · 已写入 0 个节点';
     $('#livePause').textContent = '暂停';
-    $('#livePause').onclick = () => { livePaused = !livePaused; $('#livePause').textContent = livePaused ? '继续' : '暂停'; };
+    $('#livePause').onclick = () => {
+      livePaused = !livePaused;
+      $('#livePause').textContent = livePaused ? '继续' : '暂停';
+      if (!rec) return;
+      try { livePaused ? rec.stop() : rec.start(); } catch (e) { /* 状态竞争，忽略 */ }
+    };
+
+    if (!SpeechRec) {
+      asrError = '当前浏览器不支持语音识别（用 Chrome / Edge / Safari）';
+      ML.toast({ msg: asrError });
+    } else if (!window.isSecureContext) {
+      asrError = '语音识别需要 https 或 localhost';
+      ML.toast({ msg: asrError });
+    } else {
+      startRecognition();
+    }
     liveTimer = setInterval(tickLive, 1000);
   }
-  function stopLive() { clearInterval(liveTimer); liveTimer = null; }
+
+  function stopLive() {
+    clearInterval(liveTimer); liveTimer = null;
+    if (rec) { rec.onend = null; try { rec.stop(); } catch (e) { /* 已停 */ } rec = null; }
+    asrOn = false;
+  }
+
+  function startRecognition() {
+    rec = new SpeechRec();
+    rec.lang = 'zh-CN';
+    rec.continuous = true;
+    rec.interimResults = true;
+
+    rec.onstart = () => { asrOn = true; asrError = ''; };
+    rec.onresult = e => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const txt = e.results[i][0].transcript.trim();
+        if (!txt) continue;
+        if (e.results[i].isFinal) {
+          if (recBuf[recBuf.length - 1] !== txt) { recBuf.push(txt); pushLine(txt, false); }
+        } else interim += txt;
+      }
+      if (interim) pushLine(interim, true);
+    };
+    rec.onerror = e => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        asrError = '麦克风未授权 —— 请在地址栏放行后重开听记';
+        asrOn = false;
+        if (rec) { rec.onend = null; rec = null; }
+        ML.toast({ msg: asrError });
+      } else if (e.error === 'audio-capture') {
+        asrError = '没检测到麦克风';
+        asrOn = false;
+        if (rec) { rec.onend = null; rec = null; }
+        ML.toast({ msg: asrError });
+      } else if (e.error === 'network') {
+        asrError = '语音识别服务连不上（需要联网）';
+      }
+      // no-speech / aborted：只是静音，等 onend 自动续上
+    };
+    // 浏览器会在静音一段时间后自动结束一轮，这里无条件续上，否则说着说着就哑了
+    rec.onend = () => {
+      asrOn = false;
+      if (!ML.app.live || livePaused || !rec) return;
+      try { rec.start(); } catch (e) { setTimeout(() => { try { rec && rec.start(); } catch (e2) { /* 下一轮再试 */ } }, 300); }
+    };
+    try { rec.start(); } catch (e) { asrError = '无法启动语音识别：' + (e.message || e); }
+  }
+
+  /** 渲染一行转写；interim 行会被下一次覆盖 */
+  function pushLine(text, interim) {
+    const lines = $('#liveLines');
+    let el = interim ? lines.querySelector('.live-line[data-interim="1"]') : null;
+    if (!el) {
+      lines.querySelectorAll('.live-line').forEach(l => l.classList.add('old'));
+      if (!interim) { const old = lines.querySelector('.live-line[data-interim="1"]'); if (old) old.remove(); }
+      el = document.createElement('div');
+      el.className = 'live-line';
+      if (interim) el.dataset.interim = '1';
+      el.innerHTML = `<span class="live-who"></span><span class="live-txt"></span>`;
+      el.querySelector('.live-who').style.color = '#16806B';
+      el.querySelector('.live-who').textContent = '我';
+      lines.appendChild(el);
+    }
+    el.classList.remove('old');
+    const t = el.querySelector('.live-txt');
+    t.textContent = text;
+    t.insertAdjacentHTML('beforeend', '<span class="caret"></span>');
+    while (lines.children.length > 2) lines.removeChild(lines.firstChild);
+  }
+
+  function renderLiveTags(pending) {
+    const tags = $('#liveTags');
+    tags.innerHTML = '';
+    liveWritten.forEach(sp => {
+      const t = document.createElement('span');
+      t.className = 'live-tag' + (sp.todo || /待办/.test(sp.text) ? ' todo' : '');
+      t.textContent = sp.text;
+      tags.appendChild(t);
+    });
+    if (pending) {
+      const g = document.createElement('span');
+      g.className = 'live-tag gen';
+      g.textContent = '生成中…';
+      tags.appendChild(g);
+    }
+  }
+
+  /** 说话人会重复、识别也可能把同一句切两遍 —— 归一化后比对，别把同一条要点写两次 */
+  const normalize = s => String(s || '').replace(/[\s，。、,.!?！？：:；;（）()「」“”"']/g, '').toLowerCase();
+  function isDuplicate(text) {
+    const key = normalize(text);
+    if (key.length < 3) return true;
+    let dup = false;
+    ML.walk(ML.app.doc.root, nd => {
+      const k = normalize(nd.text);
+      if (!k) return;
+      if (k === key || (k.length >= 6 && key.length >= 6 && (k.includes(key) || key.includes(k)))) { dup = true; return false; }
+    });
+    return dup;
+  }
+
+  function writeLiveNode(spec) {
+    if (isDuplicate(spec.text)) return;
+    const doc = ML.app.doc;
+    let branch = doc.root.children.find(b => b.text.includes(spec.branch) || spec.branch.includes(b.text));
+    if (!branch) { branch = ML.node(spec.branch); doc.root.children.push(branch); }
+    branch.children.push(ML.node(spec.text));
+    branch.collapsed = false;
+    ML.commit('实时听记写入节点', { skipHistory: true });
+    liveWritten.push(spec);
+    $('#liveGenText').textContent = `边听边生成 · 已写入 ${liveWritten.length} 个节点`;
+    renderLiveTags(false);
+    ML.toast({ msg: '实时听记：新节点已挂到「' + branch.text + '」', ava: '记', avaColor: '#16806B' });
+  }
+
+  /** 每隔一段时间把攒下的转写交给模型抽要点 */
+  function maybeExtract() {
+    if (extracting || !ML.ai.engine.ready) return;
+    if (!recBuf.length) return;
+    if (liveSec - lastExtractSec < 10) return;      // 至少 10 秒攒一批，别把模型打爆
+    const chunk = recBuf.join('。');
+    if (chunk.length < 12) return;
+    recBuf = [];
+    lastExtractSec = liveSec;
+    extracting = true;
+    renderLiveTags(true);
+    ML.ai.liveExtract(chunk, ML.app.doc)
+      .then(nodes => {
+        const before = liveWritten.length;
+        (nodes || []).forEach(writeLiveNode);
+        if (liveWritten.length === before) renderLiveTags(false);   // 全被判重就把「生成中」收掉
+      })
+      .catch(e => { renderLiveTags(false); ML.ai.engine.lastError = String(e.message || e); })
+      .then(() => { extracting = false; });
+  }
 
   function tickLive() {
     if (livePaused) return;
@@ -418,47 +595,7 @@
     const h = String(Math.floor(liveSec / 3600)).padStart(2, '0');
     const m = String(Math.floor(liveSec / 60) % 60).padStart(2, '0');
     const s = String(liveSec % 60).padStart(2, '0');
-    $('#liveTimer').textContent = `${h}:${m}:${s} · 本机转写 + 本地 LLM`;
-
-    // 每 4 秒出一条转写
-    if (liveSec % 4 === 1 && liveIdx < ML.ai.transcript.length) {
-      const t = ML.ai.transcript[liveIdx++];
-      const lines = $('#liveLines');
-      lines.querySelectorAll('.live-line').forEach(l => l.classList.add('old'));
-      const el = document.createElement('div');
-      el.className = 'live-line';
-      el.innerHTML = `<span class="live-who" style="color:${t.color}">${t.who}</span><span class="live-txt"></span>`;
-      el.querySelector('.live-txt').innerHTML = '';
-      el.querySelector('.live-txt').textContent = t.text;
-      el.querySelector('.live-txt').insertAdjacentHTML('beforeend', '<span class="caret"></span>');
-      lines.appendChild(el);
-      while (lines.children.length > 2) lines.removeChild(lines.firstChild);
-    }
-    // 每 8 秒生成一个节点
-    if (liveSec % 8 === 0 && liveNodeIdx < ML.ai.liveNodes.length) {
-      const spec = ML.ai.liveNodes[liveNodeIdx++];
-      const doc = ML.app.doc;
-      let branch = doc.root.children.find(b => b.text.includes(spec.branch) || spec.branch.includes(b.text));
-      if (!branch) { branch = ML.node(spec.branch); doc.root.children.push(branch); }
-      branch.children.push(ML.node(spec.text));
-      branch.collapsed = false;
-      ML.commit('实时听记写入节点', { skipHistory: true });
-      $('#liveGenText').textContent = `边听边生成 · 已写入 ${liveNodeIdx} 个节点`;
-      const tags = $('#liveTags');
-      tags.innerHTML = '';
-      ML.ai.liveNodes.slice(0, liveNodeIdx).forEach(sp => {
-        const t = document.createElement('span');
-        t.className = 'live-tag' + (/待办/.test(sp.text) ? ' todo' : '');
-        t.textContent = sp.text;
-        tags.appendChild(t);
-      });
-      if (liveNodeIdx < ML.ai.liveNodes.length) {
-        const g = document.createElement('span');
-        g.className = 'live-tag gen';
-        g.textContent = '生成中…';
-        tags.appendChild(g);
-      }
-      ML.toast({ msg: '实时听记：新节点已挂到「' + spec.branch + '」', ava: '记', avaColor: '#16806B' });
-    }
+    $('#liveTimer').textContent = `${h}:${m}:${s} · ${liveStatusText()}`;
+    maybeExtract();
   }
 })();
