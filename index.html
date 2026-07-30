@@ -127,7 +127,7 @@
               <span class="live-ring"><span class="ring"></span><span class="core"></span></span>
               <div class="flex1">
                 <div class="live-title">实时听记 Copilot</div>
-                <div class="live-sub mono" id="liveTimer">00:00:00 · 本机转写 + 本地 LLM</div>
+                <div class="live-sub mono" id="liveTimer">00:00:00 · TeleSpeech + MiniMax-M3</div>
               </div>
               <span class="live-pause" id="livePause">暂停</span>
             </div>
@@ -169,7 +169,7 @@
         <div class="sp-head">
           <span class="sp-logo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg></span>
           <span class="sp-title">协作面板</span>
-          <span class="sp-badge">本地模型</span>
+          <span class="sp-badge" id="spBadge">本地规则</span>
           <div class="flex1"></div>
           <button class="sp-close" id="spClose"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
@@ -235,6 +235,7 @@
           <div class="flex1"></div>
           <input class="lib-search" id="libSearch" placeholder="搜索节点内容（本地全文）">
           <button class="btn-ghost" id="btnImport">导入 .mind</button>
+          <button class="btn-ghost" id="btnLibBlank">新建空白</button>
           <button class="btn-dark" id="btnLibNew">新建 · 一句话生成</button>
         </div>
         <div class="lib-grid" id="libGrid"></div>
@@ -283,22 +284,19 @@
           </div>
           <div class="sync-div"></div>
           <div class="sync-row"><div class="flex1"><div class="sync-name-s">本地存储位置</div><div class="sync-desc mono">浏览器本地存储 (localStorage)</div></div><button class="btn-ghost btn-s" id="btnExportAll">导出全部</button></div>
-          <div class="sync-row"><div class="flex1"><div class="sync-name-s">实时听记（ASR）</div><div class="sync-desc">本机语音模型转写 · 音频不落盘、不上传</div></div><button class="btn-ghost btn-s">选择模型</button></div>
+          <div class="sync-row"><div class="flex1"><div class="sync-name-s">实时听记（ASR）</div><div class="sync-desc" id="asrDesc">硅基流动 TeleSpeechASR（云端转写）</div></div><button class="btn-ghost btn-s" id="btnAsrCheck">检测</button></div>
           <div class="sync-row"><div class="flex1"><div class="sync-name-s">本地版本历史</div><div class="sync-desc" id="histStat">保留 20 步 · 当前 0 条</div></div><button class="btn-ghost btn-s" id="btnClearHist">清空</button></div>
           <div class="sync-row"><div class="flex1"><div class="sync-name-s">冲突处理</div><div class="sync-desc">本地为准，远端另存为副本</div></div><button class="btn-ghost btn-s">切换</button></div>
         </div>
         <div class="sync-card sync-row">
-          <div class="flex1"><div class="sync-name">AI 运行位置</div><div class="sync-desc">续写与总结走本地模型；复杂重构可选云端模型（会提示）。</div></div>
-          <div class="seg" id="segAi">
-            <span class="seg-item active" data-v="local-first">本地优先</span>
-            <span class="seg-item" data-v="local-only">仅本地</span>
-            <span class="seg-item" data-v="cloud">云端</span>
-          </div>
+          <div class="flex1"><div class="sync-name">AI 服务</div><div class="sync-desc" id="aiStatusDesc">正在探测…</div></div>
+          <span class="ai-dot off" id="aiStatusDot"></span>
+          <button class="btn-ghost btn-s" id="btnAiCheck">重新检测</button>
         </div>
         <div class="sync-stats">
           <div class="stat-card"><div class="stat-num" id="statBoot">0.2s</div><div class="stat-lbl">冷启动到可编辑</div></div>
           <div class="stat-card"><div class="stat-num" id="statNodes">0</div><div class="stat-lbl">当前文档节点数</div></div>
-          <div class="stat-card"><div class="stat-num">100%</div><div class="stat-lbl">断网可用功能</div></div>
+          <div class="stat-card"><div class="stat-num">0</div><div class="stat-lbl">前端依赖 / 构建步骤</div></div>
         </div>
       </div>
     </div>
@@ -329,7 +327,7 @@
           <span class="chip-s" id="genTone" data-v="简洁">语气 简洁</span>
           <span class="chip-s chip-mcp">引用 Notion + Linear（MCP）</span>
           <div class="flex1"></div>
-          <span class="gen-eta">本地模型 · 预计 1.2s</span>
+          <span class="gen-eta" id="genEta">本地规则草稿</span>
         </div>
       </div>
       <div class="gen-body">
@@ -347,6 +345,22 @@
         <div class="flex1"></div>
         <button class="btn-ghost" id="genRegen">重新生成</button>
         <button class="btn-dark" id="genAccept">写入画布</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======= 演示讲稿 ======= -->
+  <div class="overlay overlay-center hidden" id="scriptOverlay">
+    <div class="gen-dialog">
+      <div class="gen-head">
+        <div class="gen-title">AI 讲稿</div>
+        <div class="gen-sub" id="scriptSub">根据当前导图生成，可直接照读。</div>
+      </div>
+      <div class="script-body" id="scriptBody"></div>
+      <div class="gen-foot">
+        <div class="flex1"></div>
+        <button class="btn-ghost" id="scriptCopy">复制</button>
+        <button class="btn-dark" id="scriptClose">关闭</button>
       </div>
     </div>
   </div>

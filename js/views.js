@@ -91,14 +91,20 @@
             vw.renderOutline();
           }
         } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-          // AI 补下一层
+          // AI 补下一层（真实模型是异步的，先给个占位提示）
           e.preventDefault();
-          const sugg = ML.ai.suggestChildren(node);
-          sugg.forEach(t => node.children.push(ML.node(t)));
-          node.collapsed = false;
-          ML.commit('AI 补全下一层', { skipRender: true });
-          vw.renderOutline();
-          ML.toast({ msg: 'AI 已为「' + node.text + '」补全 ' + sugg.length + ' 项' });
+          if (input.dataset.aiBusy) return;
+          input.dataset.aiBusy = '1';
+          ML.toast({ msg: '正在为「' + node.text + '」补全下一层…', ava: 'AI', avaColor: '#3D4FB8' });
+          ML.ai.suggestChildren(node, doc).then(sugg => {
+            sugg.forEach(t => node.children.push(ML.node(t)));
+            node.collapsed = false;
+            ML.commit('AI 补全下一层', { skipRender: true });
+            vw.renderOutline();
+            ML.toast({ msg: 'AI 已为「' + node.text + '」补全 ' + sugg.length + ' 项' });
+          }).catch(err => {
+            ML.toast({ msg: '补全失败：' + (err.message || err) });
+          }).then(() => { delete input.dataset.aiBusy; });
         }
       });
       list.appendChild(row);
@@ -243,6 +249,7 @@
   vw.initLibrary = function () {
     $('#libSearch').addEventListener('input', e => { libQuery = e.target.value.trim(); vw.renderLibrary(); });
     $('#btnLibNew').addEventListener('click', () => ML.gen.open());
+    $('#btnLibBlank').addEventListener('click', () => ML.newBlankDoc());
     $('#btnImport').addEventListener('click', () => $('#fileImport').click());
     $('#fileImport').addEventListener('change', e => {
       const file = e.target.files[0];
@@ -275,26 +282,14 @@
       card.className = 'tpl-card';
       card.innerHTML = tplThumb(t) + `<div><div class="tpl-name">${t.name}</div><div class="tpl-desc">${t.desc}</div></div>`;
       card.addEventListener('click', () => {
-        const root = t.make();
-        const doc = ML.newDoc(root.text, root, '模板');
-        ML.app.docs.push(doc);
-        ML.saveAll();
-        ML.openDoc(doc.id);
-        ML.setView('canvas');
-        ML.toast({ msg: '已从「' + t.name + '」模板创建' });
+        ML.createDoc({ root: t.make(), folder: '模板', msg: '已从「' + t.name + '」模板创建' });
       });
       grid.appendChild(card);
     });
     const blank = document.createElement('div');
     blank.className = 'tpl-card tpl-blank';
     blank.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#6E6A60" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><div class="tpl-name">空白画布</div>`;
-    blank.addEventListener('click', () => {
-      const doc = ML.newDoc('未命名', ML.node('中心主题'), '未分类');
-      ML.app.docs.push(doc);
-      ML.saveAll();
-      ML.openDoc(doc.id);
-      ML.setView('canvas');
-    });
+    blank.addEventListener('click', () => ML.newBlankDoc());
     grid.appendChild(blank);
   };
   function tplThumb(t) {
@@ -365,13 +360,11 @@
     sw.addEventListener('click', () => { s.cloud = !s.cloud; ML.store.saveSettings(s); syncCloudUi(); ML.toast({ msg: s.cloud ? '云同步已开启（演示：仅本地标记）' : '云同步已关闭' }); });
     syncCloudUi();
 
-    document.querySelectorAll('#segAi .seg-item').forEach(el => {
-      el.classList.toggle('active', el.dataset.v === s.aiMode);
-      el.addEventListener('click', () => {
-        s.aiMode = el.dataset.v;
-        ML.store.saveSettings(s);
-        document.querySelectorAll('#segAi .seg-item').forEach(x => x.classList.toggle('active', x === el));
-      });
+    $('#btnAiCheck').addEventListener('click', async () => {
+      $('#aiStatusDesc').textContent = '正在探测…';
+      const e = await ML.ai.engine.probe();
+      ML.refreshAiStatus();
+      ML.toast({ msg: e.ready ? '已连接 ' + e.provider + ' ' + e.model : 'AI 未连接：' + (e.lastError || '未知原因') });
     });
 
     $('#btnExportAll').addEventListener('click', () => {
