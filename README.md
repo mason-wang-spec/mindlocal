@@ -14,7 +14,7 @@
 - ✅ 思维导图编辑器：节点增删改、双击编辑、折叠/展开、分支配色、连线样式、平移缩放、缩略图导航
 - ✅ **拖拽整理层级**：拖到节点中部 = 挂成其子节点；拖到节点上/下边缘 = 在兄弟间插到前/后；拖到空白 = 升为顶层分支。拖拽中有幽灵节点、绿色插入线、落点高亮和文字提示；禁止拖进自己的子树，拖回原位不产生多余历史
 - ✅ **AI 全部走云端 MiniMax-M3**：一句话生成、inline 续写、总结、找缺失分支、生成结论、重构重排、自由对话、演示讲稿
-- ✅ **实时听记**：浏览器内置语音识别转写 → MiniMax-M3 边听边抽要点 → 自动挂到对应分支（写入前判重）
+- ✅ **实时听记**：硅基流动 TeleSpeechASR 云端转写（16kHz PCM 采集 + 前端静音断句分段）→ MiniMax-M3 边听边抽要点 → 自动挂到对应分支（写入前判重）
 - ✅ **新建**：文件库「新建空白」、模板页任一模板、`Ctrl+N`（加 `Shift` 走一句话生成）、`Ctrl+K` 指令面板；工具栏 `+` 未选中节点时挂到中心主题
 - ✅ 大纲模式（与画布双向同步）、演示模式（按分支自动分页）
 - ✅ 多文档文件库：文件夹分组、全文搜索、`.mind` 文件导入/导出
@@ -36,7 +36,8 @@
 npm start          # 即 node serve.js，打开 http://localhost:5173
 ```
 
-前端零依赖、无构建；`serve.js` 只做两件事：发静态文件、把 `/api/ai/chat` 转发给 MiniMax。
+前端零依赖、无构建；`serve.js` 只做三件事：发静态文件、把 `/api/ai/chat` 转发给 MiniMax、
+把 `/api/asr/transcribe` 的音频段转发给硅基流动 TeleSpeechASR 转写。
 直接双击 `index.html`（file://）也能编辑导图，但调不到后端，AI 与语音识别都不可用。
 
 ### 配置 AI
@@ -44,10 +45,13 @@ npm start          # 即 node serve.js，打开 http://localhost:5173
 在项目根目录建 `.env.local`（已在 `.gitignore` 里，不会入库）：
 
 ```bash
-MINIMAX_API_KEY=你的密钥
+MINIMAX_API_KEY=你的密钥              # 导图 AI 能力（MiniMax-M3）
+SILICONFLOW_API_KEY=你的密钥         # 实时听记转写（TeleSpeechASR，目前免费）
 # 可选：
-# MINIMAX_HOST=api.minimaxi.com   # 国内站，默认；海外站为 api.minimax.io
+# MINIMAX_HOST=api.minimaxi.com     # 国内站，默认；海外站为 api.minimax.io
 # MINIMAX_MODEL=MiniMax-M3
+# SILICONFLOW_HOST=api.siliconflow.cn
+# SILICONFLOW_ASR_MODEL=TeleAI/TeleSpeechASR
 ```
 
 密钥只停留在服务端进程内，浏览器通过 `/api/ai/chat` 调用，前端代码和 localStorage 里都不会出现密钥。
@@ -62,20 +66,23 @@ MINIMAX_API_KEY=你的密钥
   （Cloudflare Workers / Vercel Function），路径挂到 `/api/ai/chat`，
   再提供 `/api/ai/status` 返回 `{ok:true, enabled:true, provider:'MiniMax', model:'MiniMax-M3'}`
 - 密钥放平台的环境变量，**绝不要写进前端**
-- 语音识别需要 **https**（浏览器要求安全上下文）
+- 实时听记的 `/api/asr/transcribe` 是普通 POST（一段 WAV 进、一句文本出），
+  和 `/api/ai/chat` 一样十几行就能搬进 serverless
+- 语音识别需要 **https**（浏览器拿麦克风要求安全上下文）
 
 想让本机 `serve.js` 对外提供服务：`HOST=0.0.0.0 npm start`（默认只监听 127.0.0.1）。
 
 ### 关于语音识别
 
 MiniMax 开放平台**没有 ASR 接口**（`/v1/audio/transcriptions` 等路径均 404，文件上传也不接受
-asr 类 purpose；这不是权限问题——同一把 key 调 TTS 能正常返回音频）。所以实时听记用浏览器内置的
-`SpeechRecognition`：Chrome / Edge / Safari 自带，本身就是厂商的云服务，零安装、零额外密钥、
-不往前端塞任何模型。
+asr 类 purpose；这不是权限问题——同一把 key 调 TTS 能正常返回音频）。所以实时听记接的是
+**硅基流动的 TeleSpeechASR**（OpenAI 风格的 `/v1/audio/transcriptions` 文件转写接口，目前免费）：
+前端用 AudioWorklet 采 16kHz 单声道 PCM，按能量做静音检测断句，每段打包成 WAV 经
+`serve.js` 的 `/api/asr/transcribe` 转发转写，整句文本再进 MiniMax-M3 抽要点。
 
-代价是要联网、要 https（或 localhost）、且各浏览器识别质量不一。
-如果想换成某家专业 ASR（阿里云 / 腾讯 / 讯飞 / OpenAI），在后端加一个
-`/api/asr/transcribe` 端点、前端改用 `MediaRecorder` 分段上传即可，其余链路不用动。
+由于是分段转写而非流式，字幕按句出现（说完一句约 1-2 秒后定稿），没有逐字实时预览。
+走服务端转发是因为密钥不该出现在前端。早期版本用浏览器内置 `SpeechRecognition`
+和移动云 Qwen3-ASR 实时接口，均已替换（后者需要单独付费订购）。
 
 ## 功能一览
 
@@ -120,10 +127,11 @@ js/data.js        文档模型、localStorage 持久化、模板
 js/layout.js      思维导图树布局与连线路径
 js/ai.js          AI 引擎：全部异步调用 MiniMax-M3，无本地兜底
 js/canvas.js      画布编辑器（渲染、拖拽换层级、便签、缩略图）
-js/panels.js      侧栏、Copilot/评论/便签面板、实时听记（浏览器识别 → M3）
+js/panels.js      侧栏、Copilot/评论/便签面板、实时听记（TeleSpeechASR → M3）
+js/pcm-worklet.js 实时听记的 16kHz PCM 采集 Worklet
 js/views.js       大纲、演示、文件库、模板、MCP、设置
 js/main.js        应用状态、视图切换、指令面板、一句话生成、快捷键、AI 状态标识
-serve.js          零依赖静态服务器 + MiniMax 代理（全部逻辑约 160 行）
+serve.js          零依赖静态服务器 + MiniMax 代理 + TeleSpeechASR 转写代理
 .env.local        密钥（gitignore，不入库）
 ```
 

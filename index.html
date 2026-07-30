@@ -127,7 +127,7 @@
               <span class="live-ring"><span class="ring"></span><span class="core"></span></span>
               <div class="flex1">
                 <div class="live-title">实时听记 Copilot</div>
-                <div class="live-sub mono" id="liveTimer">00:00:00 · 本机转写 + 本地 LLM</div>
+                <div class="live-sub mono" id="liveTimer">00:00:00 · TeleSpeech + MiniMax-M3</div>
               </div>
               <span class="live-pause" id="livePause">暂停</span>
             </div>
@@ -284,7 +284,7 @@
           </div>
           <div class="sync-div"></div>
           <div class="sync-row"><div class="flex1"><div class="sync-name-s">本地存储位置</div><div class="sync-desc mono">浏览器本地存储 (localStorage)</div></div><button class="btn-ghost btn-s" id="btnExportAll">导出全部</button></div>
-          <div class="sync-row"><div class="flex1"><div class="sync-name-s">实时听记（ASR）</div><div class="sync-desc" id="asrDesc">浏览器内置语音识别（云端，无需安装）</div></div><button class="btn-ghost btn-s" id="btnAsrCheck">检测</button></div>
+          <div class="sync-row"><div class="flex1"><div class="sync-name-s">实时听记（ASR）</div><div class="sync-desc" id="asrDesc">硅基流动 TeleSpeechASR（云端转写）</div></div><button class="btn-ghost btn-s" id="btnAsrCheck">检测</button></div>
           <div class="sync-row"><div class="flex1"><div class="sync-name-s">本地版本历史</div><div class="sync-desc" id="histStat">保留 20 步 · 当前 0 条</div></div><button class="btn-ghost btn-s" id="btnClearHist">清空</button></div>
           <div class="sync-row"><div class="flex1"><div class="sync-name-s">冲突处理</div><div class="sync-desc">本地为准，远端另存为副本</div></div><button class="btn-ghost btn-s">切换</button></div>
         </div>

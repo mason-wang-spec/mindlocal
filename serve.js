@@ -1,6 +1,7 @@
-/* MindLocal — 静态服务器 + MiniMax 代理：node serve.js [端口]
+/* MindLocal — 静态服务器 + AI 代理：node serve.js [端口]
  *
- * 整个后端只做两件事：发静态文件、把 /api/ai/chat 转发给 MiniMax。
+ * 整个后端只做三件事：发静态文件、把 /api/ai/chat 转发给 MiniMax、
+ * 把 /api/asr/transcribe 的音频段转发给硅基流动 TeleSpeechASR 转写。
  * 存在的唯一理由是 API Key 不能出现在前端 JS 里 —— 密钥留在本进程内存，
  * 从 .env.local 或环境变量读入。这段逻辑很薄，换成任何 serverless
  * （Cloudflare Workers / Vercel Function）都是十几行的事。
@@ -10,6 +11,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const ROOT = __dirname;
 const PORT = +(process.argv[2] || process.env.PORT || 5173);
@@ -31,6 +33,12 @@ const AI = {
   key: process.env.MINIMAX_API_KEY || '',
   host: process.env.MINIMAX_HOST || 'api.minimaxi.com', // 国内站；海外站为 api.minimax.io
   model: process.env.MINIMAX_MODEL || 'MiniMax-M3',
+};
+
+const ASR = {
+  key: process.env.SILICONFLOW_API_KEY || '',
+  host: process.env.SILICONFLOW_HOST || 'api.siliconflow.cn',
+  model: process.env.SILICONFLOW_ASR_MODEL || 'TeleAI/TeleSpeechASR',
 };
 
 const MIME = {
@@ -56,7 +64,7 @@ function readBody(req, limit = 1024 * 1024) {
       if (size > limit) { reject(new Error('请求体过大')); req.destroy(); return; }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
 }
@@ -89,7 +97,7 @@ function minimax(payload, timeoutMs = 90000) {
 async function handleChat(req, res) {
   if (!AI.key) return sendJson(res, 503, { ok: false, error: '未配置 MINIMAX_API_KEY' });
   let body;
-  try { body = JSON.parse(await readBody(req)); }
+  try { body = JSON.parse((await readBody(req)).toString('utf8')); }
   catch (e) { return sendJson(res, 400, { ok: false, error: '请求体不合法' }); }
 
   const msgs = Array.isArray(body.messages) ? body.messages : null;
@@ -127,15 +135,69 @@ async function handleChat(req, res) {
   }
 }
 
-http.createServer(async (req, res) => {
+/** POST /api/asr/transcribe：请求体是一段 WAV，包成 multipart 转发给硅基流动，回 { ok, text } */
+async function handleTranscribe(req, res) {
+  if (!ASR.key) return sendJson(res, 503, { ok: false, error: '未配置 SILICONFLOW_API_KEY' });
+  let audio;
+  try { audio = await readBody(req, 10 * 1024 * 1024); }
+  catch (e) { return sendJson(res, 400, { ok: false, error: String(e.message || e) }); }
+  if (audio.length < 100) return sendJson(res, 400, { ok: false, error: '空音频' });
+
+  const boundary = '----mindlocal' + crypto.randomBytes(8).toString('hex');
+  const body = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n${ASR.model}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="seg.wav"\r\nContent-Type: audio/wav\r\n\r\n`, 'utf8'),
+    audio,
+    Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
+  ]);
+
+  try {
+    const { status, text } = await new Promise((resolve, reject) => {
+      const up = https.request({
+        host: ASR.host, path: '/v1/audio/transcriptions', method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + ASR.key,
+          'Content-Type': 'multipart/form-data; boundary=' + boundary,
+          'Content-Length': body.length,
+        },
+      }, r => {
+        const out = [];
+        r.on('data', c => out.push(c));
+        r.on('end', () => resolve({ status: r.statusCode, text: Buffer.concat(out).toString('utf8') }));
+      });
+      up.setTimeout(60000, () => up.destroy(new Error('上游超时')));
+      up.on('error', reject);
+      up.end(body);
+    });
+    let j;
+    try { j = JSON.parse(text); } catch (e) { j = null; }
+    if (status !== 200 || !j || typeof j.text !== 'string') {
+      const why = (j && (j.message || (j.error && j.error.message))) || text.slice(0, 200);
+      return sendJson(res, 502, { ok: false, error: `ASR ${status}：${why}` });
+    }
+    sendJson(res, 200, { ok: true, text: j.text });
+  } catch (e) {
+    sendJson(res, 502, { ok: false, error: String(e.message || e) });
+  }
+}
+
+const server = http.createServer(async (req, res) => {
   const urlPath = decodeURIComponent(req.url.split('?')[0]);
 
   if (urlPath === '/api/ai/status') {
-    return sendJson(res, 200, { ok: true, enabled: !!AI.key, provider: 'MiniMax', model: AI.model });
+    return sendJson(res, 200, {
+      ok: true, enabled: !!AI.key, provider: 'MiniMax', model: AI.model,
+      asr: { enabled: !!ASR.key, provider: '硅基流动', model: ASR.model },
+    });
   }
   if (urlPath === '/api/ai/chat') {
     if (req.method !== 'POST') { res.writeHead(405); return res.end('Method Not Allowed'); }
     return handleChat(req, res);
+  }
+  if (urlPath === '/api/asr/transcribe') {
+    if (req.method !== 'POST') { res.writeHead(405); return res.end('Method Not Allowed'); }
+    return handleTranscribe(req, res);
   }
   if (urlPath.startsWith('/api/')) return sendJson(res, 404, { ok: false, error: '未知接口' });
 
@@ -149,9 +211,14 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream' });
     res.end(data);
   });
-}).listen(PORT, HOST, () => {
+});
+
+server.listen(PORT, HOST, () => {
   console.log(`MindLocal running at http://localhost:${PORT}`);
   console.log(AI.key
     ? `AI：${AI.model} @ ${AI.host}（密钥已加载，仅停留在本进程）`
     : 'AI：未配置 MINIMAX_API_KEY —— 前端会提示 AI 未连接');
+  console.log(ASR.key
+    ? `ASR：${ASR.model} @ ${ASR.host}（实时听记走 /api/asr/transcribe 转写）`
+    : 'ASR：未配置 SILICONFLOW_API_KEY —— 实时听记无法转写');
 });

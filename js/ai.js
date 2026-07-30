@@ -13,6 +13,8 @@
     provider: '',
     model: '',
     lastError: '',
+    asr: false,          // 后端配好 ASR 密钥，实时听记可转写
+    asrModel: '',
   };
 
   engine.probe = async function () {
@@ -29,10 +31,13 @@
       engine.ready = !!j.enabled;
       engine.provider = j.provider || '';
       engine.model = j.model || '';
+      engine.asr = !!(j.asr && j.asr.enabled);
+      engine.asrModel = (j.asr && j.asr.model) || '';
       if (!engine.ready) engine.lastError = '后端未配置 MINIMAX_API_KEY';
     } catch (e) {
       engine.reachable = false;
       engine.ready = false;
+      engine.asr = false;
       engine.lastError = String(e.message || e);
     }
     return engine;

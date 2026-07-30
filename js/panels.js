@@ -396,12 +396,14 @@
   };
 
   // ================= 实时听记 =================
-  // 语音识别用浏览器自带的 SpeechRecognition（Chrome/Edge/Safari 内置，本身就是云服务），
-  // 不装任何本地模型；转写文本再交给 MiniMax-M3 抽成节点。
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  // 语音识别走硅基流动 TeleSpeechASR：AudioWorklet 采 16kHz PCM，前端按静音切段，
+  // 每段打包 WAV 经 serve.js 的 /api/asr/transcribe 转写（密钥只在服务端），
+  // 转写文本再交给 MiniMax-M3 抽成节点。浏览器不加载任何本地模型。
 
   let liveTimer = null, liveSec = 0, livePaused = false;
-  let rec = null;              // SpeechRecognition 实例
+  let asrCtx = null;           // 16kHz AudioContext
+  let asrNode = null;          // AudioWorkletNode
+  let asrStream = null;        // 麦克风 MediaStream
   let recBuf = [];             // 已定稿、尚未送给模型的句子
   let liveWritten = [];        // 已写入画布的节点，用于渲染标签
   let extracting = false;      // 防止抽取请求叠加
@@ -422,7 +424,7 @@
   function liveStatusText() {
     if (asrError) return asrError;
     const brain = ML.ai.engine.ready ? ML.ai.engine.model : 'AI 未连接';
-    return (asrOn ? '浏览器语音识别' : '正在启动识别…') + ' + ' + brain;
+    return (asrOn ? 'TeleSpeech 转写' : '正在启动麦克风…') + ' + ' + brain;
   }
 
   function startLive() {
@@ -436,69 +438,131 @@
     $('#livePause').onclick = () => {
       livePaused = !livePaused;
       $('#livePause').textContent = livePaused ? '继续' : '暂停';
-      if (!rec) return;
-      try { livePaused ? rec.stop() : rec.start(); } catch (e) { /* 状态竞争，忽略 */ }
+      // 挂起音频管线即停止推流；连接保持，续播零延迟
+      if (asrCtx) (livePaused ? asrCtx.suspend() : asrCtx.resume()).catch(() => { /* 状态竞争，忽略 */ });
     };
 
-    if (!SpeechRec) {
-      asrError = '当前浏览器不支持语音识别（用 Chrome / Edge / Safari）';
+    if (!window.isSecureContext) {
+      asrError = '麦克风需要 https 或 localhost 环境';
       ML.toast({ msg: asrError });
-    } else if (!window.isSecureContext) {
-      asrError = '语音识别需要 https 或 localhost';
+    } else if (!navigator.mediaDevices || !window.AudioWorkletNode) {
+      asrError = '当前浏览器不支持麦克风采集（用新版 Chrome / Edge / Safari）';
+      ML.toast({ msg: asrError });
+    } else if (ML.ai.engine.reachable && !ML.ai.engine.asr) {
+      asrError = '后端未配置 SILICONFLOW_API_KEY —— 听记无法转写';
       ML.toast({ msg: asrError });
     } else {
-      startRecognition();
+      startAsr();
     }
     liveTimer = setInterval(tickLive, 1000);
   }
 
   function stopLive() {
     clearInterval(liveTimer); liveTimer = null;
-    if (rec) { rec.onend = null; try { rec.stop(); } catch (e) { /* 已停 */ } rec = null; }
-    asrOn = false;
+    stopAsr();
   }
 
-  function startRecognition() {
-    rec = new SpeechRec();
-    rec.lang = 'zh-CN';
-    rec.continuous = true;
-    rec.interimResults = true;
+  /** 打开麦克风 + 16kHz 采集管线，之后 PCM 块进 feedPcm 按静音切段 */
+  async function startAsr() {
+    try {
+      asrStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+    } catch (e) {
+      asrError = e.name === 'NotAllowedError' ? '麦克风未授权 —— 请在地址栏放行后重开听记'
+        : e.name === 'NotFoundError' ? '没检测到麦克风'
+          : '无法打开麦克风：' + (e.message || e.name);
+      ML.toast({ msg: asrError });
+      return;
+    }
+    if (!ML.app.live) return stopAsr();          // 等授权的时候用户已经把听记关了
+    try {
+      asrCtx = new AudioContext({ sampleRate: 16000 });
+      await asrCtx.audioWorklet.addModule('js/pcm-worklet.js');
+      asrNode = new AudioWorkletNode(asrCtx, 'pcm-capture');
+      asrCtx.createMediaStreamSource(asrStream).connect(asrNode);
+      asrNode.port.onmessage = ev => feedPcm(ev.data);
+      asrOn = true; asrError = '';
+    } catch (e) {
+      asrError = '音频初始化失败：' + (e.message || e);
+      stopAsr();
+      ML.toast({ msg: asrError });
+    }
+  }
 
-    rec.onstart = () => { asrOn = true; asrError = ''; };
-    rec.onresult = e => {
-      let interim = '';
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const txt = e.results[i][0].transcript.trim();
-        if (!txt) continue;
-        if (e.results[i].isFinal) {
-          if (recBuf[recBuf.length - 1] !== txt) { recBuf.push(txt); pushLine(txt, false); }
-        } else interim += txt;
-      }
-      if (interim) pushLine(interim, true);
-    };
-    rec.onerror = e => {
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-        asrError = '麦克风未授权 —— 请在地址栏放行后重开听记';
-        asrOn = false;
-        if (rec) { rec.onend = null; rec = null; }
-        ML.toast({ msg: asrError });
-      } else if (e.error === 'audio-capture') {
-        asrError = '没检测到麦克风';
-        asrOn = false;
-        if (rec) { rec.onend = null; rec = null; }
-        ML.toast({ msg: asrError });
-      } else if (e.error === 'network') {
-        asrError = '语音识别服务连不上（需要联网）';
-      }
-      // no-speech / aborted：只是静音，等 onend 自动续上
-    };
-    // 浏览器会在静音一段时间后自动结束一轮，这里无条件续上，否则说着说着就哑了
-    rec.onend = () => {
-      asrOn = false;
-      if (!ML.app.live || livePaused || !rec) return;
-      try { rec.start(); } catch (e) { setTimeout(() => { try { rec && rec.start(); } catch (e2) { /* 下一轮再试 */ } }, 300); }
-    };
-    try { rec.start(); } catch (e) { asrError = '无法启动语音识别：' + (e.message || e); }
+  // ---- 静音切段（转写接口按整段收音频，没有服务端 VAD，只能前端断句）----
+  // worklet 每 200ms 发一块（3200 采样）。能量高于阈值算「说话」；
+  // 说话后连续 600ms 静音就切一段送转写；超过 15s 强制切，防止一段太长。
+  const SEG = { silenceRms: 300, cutSilence: 3, minSpeech: 3, maxBlocks: 75 };
+  let segBuf = [];             // 当前段的 PCM 块
+  let segSpeech = 0;           // 段内「说话」块数
+  let segSilent = 0;           // 段尾连续静音块数
+
+  function feedPcm(pcm) {
+    if (livePaused) return;
+    let sum = 0;
+    for (let i = 0; i < pcm.length; i++) sum += pcm[i] * pcm[i];
+    const loud = Math.sqrt(sum / pcm.length) >= SEG.silenceRms;
+
+    if (!segBuf.length && !loud) return;         // 段首静音直接丢
+    segBuf.push(pcm);
+    if (loud) { segSpeech++; segSilent = 0; }
+    else segSilent++;
+
+    if (segSilent >= SEG.cutSilence || segBuf.length >= SEG.maxBlocks) {
+      if (segSpeech >= SEG.minSpeech) flushSeg();
+      else { segBuf = []; segSpeech = 0; segSilent = 0; }   // 太短，当噪声丢掉
+    }
+  }
+
+  /** 把当前段打包 WAV 送转写 */
+  function flushSeg() {
+    const blocks = segBuf;
+    segBuf = []; segSpeech = 0; segSilent = 0;
+    let n = 0;
+    blocks.forEach(b => { n += b.length; });
+    const pcm = new Int16Array(n);
+    let off = 0;
+    blocks.forEach(b => { pcm.set(b, off); off += b.length; });
+
+    pushLine('转写中…', true);
+    fetch('/api/asr/transcribe', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: pcmToWav(pcm) })
+      .then(r => r.json())
+      .then(j => {
+        if (!j.ok) throw new Error(j.error || '转写失败');
+        asrError = '';
+        const txt = String(j.text || '').trim();
+        if (txt && recBuf[recBuf.length - 1] !== txt) { recBuf.push(txt); pushLine(txt, false); }
+        else removeInterim();
+      })
+      .catch(e => { asrError = 'ASR：' + (e.message || e); removeInterim(); });
+  }
+
+  function removeInterim() {
+    const el = $('#liveLines').querySelector('.live-line[data-interim="1"]');
+    if (el) el.remove();
+  }
+
+  /** 16kHz 单声道 Int16 → WAV（44 字节头 + PCM） */
+  function pcmToWav(pcm) {
+    const buf = new ArrayBuffer(44 + pcm.length * 2);
+    const v = new DataView(buf);
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); str(8, 'WAVEfmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, 'data'); v.setUint32(40, pcm.length * 2, true);
+    new Int16Array(buf, 44).set(pcm);
+    return buf;
+  }
+
+  function stopAsr() {
+    if (segSpeech >= SEG.minSpeech) flushSeg();  // 别把最后一句吞掉
+    segBuf = []; segSpeech = 0; segSilent = 0;
+    if (asrNode) { try { asrNode.disconnect(); } catch (e) { /* 已断 */ } asrNode = null; }
+    if (asrCtx) { try { asrCtx.close(); } catch (e) { /* 已断 */ } asrCtx = null; }
+    if (asrStream) { asrStream.getTracks().forEach(t => t.stop()); asrStream = null; }
+    asrOn = false;
   }
 
   /** 渲染一行转写；interim 行会被下一次覆盖 */

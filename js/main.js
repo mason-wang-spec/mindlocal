@@ -384,14 +384,13 @@
 
     const asrDesc = $('#asrDesc');
     if (asrDesc) {
-      const has = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
-      asrDesc.textContent = !has
-        ? '当前浏览器不支持语音识别（用 Chrome / Edge / Safari）'
-        : !window.isSecureContext
-          ? '语音识别需要 https 或 localhost 环境'
-          : e.ready
-            ? `浏览器内置语音识别（云端，无需安装）· 转写文本交给 ${e.model} 抽成节点`
-            : '浏览器内置语音识别可用，但 AI 未连接，转写不会被抽成节点';
+      asrDesc.textContent = !window.isSecureContext
+        ? '麦克风需要 https 或 localhost 环境'
+        : !e.reachable
+          ? '连不上后端 —— 听记转写经 serve.js 代理调硅基流动'
+          : !e.asr
+            ? '后端未配置 SILICONFLOW_API_KEY —— 实时听记无法转写'
+            : `硅基流动 ${e.asrModel}（云端转写）` + (e.ready ? ` · 转写交给 ${e.model} 抽成节点` : ' · 但 AI 未连接，转写不会被抽成节点');
     }
   };
 
@@ -546,7 +545,7 @@
     $('#btnAsrCheck').addEventListener('click', async () => {
       await ML.ai.engine.probe();
       ML.refreshAiStatus();
-      const ok = !!(window.SpeechRecognition || window.webkitSpeechRecognition) && window.isSecureContext;
+      const ok = ML.ai.engine.asr && window.isSecureContext && !!navigator.mediaDevices;
       ML.toast({ msg: ok ? '语音识别可用，点工具栏「实时听记」开始' : $('#asrDesc').textContent });
     });
     $('#pbNext').addEventListener('click', () => ML.views.presentNext());
