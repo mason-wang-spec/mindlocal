@@ -49,7 +49,7 @@
     const app = ML.app, doc = app.doc;
     $('#sideDocName').textContent = doc.name;
     const kb = Math.max(1, Math.round(JSON.stringify(doc).length / 1024));
-    $('#sideDocMeta').textContent = (kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb + ' KB') + ' · 本地 · 无冲突';
+    $('#sideDocMeta').textContent = (kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb + ' KB') + ' · ' + (ML.app.doc.folder || '未分类');
 
     const wrap = $('#sideOutline');
     wrap.innerHTML = '';
@@ -58,7 +58,7 @@
       el.className = 'so-item' + (depth === 0 ? ' root' : '') + (node.id === app.sel ? ' active' : '');
       if (depth > 0) el.style.paddingLeft = (6 + depth * 12) + 'px';
       const color = depth === 0 ? '#1C1B18' : (ML.branchColor(doc, node.id) || '#8A857A');
-      el.innerHTML = `<span class="sq" style="background:${color}"></span><span class="so-txt"></span>`;
+      el.innerHTML = `<span class="sq" style="background:${ML.safeColor(color)}"></span><span class="so-txt"></span>`;
       el.querySelector('.so-txt').textContent = node.text;
       el.addEventListener('click', () => { ML.select(node.id); ML.canvas.centerNode(node.id); });
       wrap.appendChild(el);
@@ -71,7 +71,8 @@
     hist.innerHTML = '';
     const now = document.createElement('div');
     now.className = 'hist-item now';
-    now.innerHTML = `<span class="hist-dot"></span><div class="hist-t">现在 · 已保存</div><div class="hist-d">${doc.history[0] ? doc.history[0].label : '当前状态'}</div>`;
+    now.innerHTML = '<span class="hist-dot"></span><div class="hist-t">现在 · 已保存</div><div class="hist-d"></div>';
+    now.querySelector('.hist-d').textContent = doc.history[0] ? doc.history[0].label : '当前状态';
     hist.appendChild(now);
     doc.history.slice(1, 7).forEach((h, i) => {
       const el = document.createElement('div');
@@ -84,6 +85,7 @@
           if (!confirm('恢复到「' + h.label + '」？当前状态会先存入历史。')) return;
           ML.snapshotHistory('恢复前的状态');
           doc.root = JSON.parse(h.snapshot);
+          ML.pruneOrphanComments(doc);
           ML.select(null);
           ML.commit('恢复版本：' + h.label, { skipHistory: true });
           ML.toast({ msg: '已恢复到 ' + ML.fmtTime(h.time) + ' 的版本' });
@@ -139,7 +141,7 @@
         const tEls = wrapEl.querySelectorAll('.chat-item-t'), sEls = wrapEl.querySelectorAll('.chat-item-s');
         (m.result.items || []).forEach((it, i) => { tEls[i].textContent = it.title; sEls[i].textContent = it.sub || ''; });
         const applyBtn = wrapEl.querySelector('.chat-apply');
-        if (applyBtn) applyBtn.addEventListener('click', () => { applyResult(m.result.apply); applyBtn.textContent = '已应用 ✓'; applyBtn.disabled = true; });
+        if (applyBtn) applyBtn.addEventListener('click', () => { applyResult(m.result.apply, m.result.__docId); applyBtn.textContent = '已应用 ✓'; applyBtn.disabled = true; });
         body.appendChild(wrapEl);
       }
     });
@@ -160,7 +162,7 @@
   }
 
   function sourcesChips(result) {
-    const s = ML.app.settings.mcp;
+    const s = ML.app.settings.mcp || {};
     const out = [];
     // 第一枚 chip 是真实的：这条回答到底谁生成的
     if (result && result.source) out.push(result.source);
@@ -170,8 +172,12 @@
     return out;
   }
 
+  let aiEpoch = 0;               // 每次换文档 +1，用来作废在途的 AI 请求
+
   function runAi(userText, fn) {
     const app = ML.app;
+    const docId = app.doc.id;    // 结果回来时必须还是这份文档，否则丢弃
+    const epoch = aiEpoch;
     app.chat.push({ role: 'user', text: userText });
     const placeholder = { role: 'thinking' };
     app.chat.push(placeholder);
@@ -185,6 +191,13 @@
     ).then(result => {
       const i = app.chat.indexOf(placeholder);
       if (i >= 0) app.chat.splice(i, 1);
+      if (epoch !== aiEpoch || app.doc.id !== docId) {
+        // 用户在等待期间换了文档：这条回答属于上一份，别串到这一份来
+        pn.renderPanel();
+        ML.toast({ msg: '已切换文档，上一份的 AI 结果已丢弃' });
+        return;
+      }
+      result.__docId = docId;
       app.chat.push({ role: 'ai', result, sources: sourcesChips(result) });
       pn.renderPanel();
     });
@@ -200,9 +213,10 @@
     runAi(text, () => ML.ai.freeform(ML.app.doc, text, sel ? sel.node : null));
   }
 
-  function applyResult(apply) {
+  function applyResult(apply, docId) {
     const doc = ML.app.doc;
     if (!apply) return;
+    if (docId && docId !== doc.id) { ML.toast({ msg: '这条结果属于另一份文档，未应用' }); return; }
     if (apply.type === 'addBranches') {
       apply.branches.forEach(b => doc.root.children.push(ML.node(b)));
       ML.commit('AI 补充分支');
@@ -259,15 +273,20 @@
         const f = ML.findNode(doc.root, c.nodeId);
         const el = document.createElement('div');
         el.className = 'cm-card' + (c.resolved ? ' resolved' : '');
-        const color = f ? (ML.branchColor(doc, c.nodeId) || '#3D4FB8') : '#8A857A';
+        const color = ML.safeColor(f ? ML.branchColor(doc, c.nodeId) : null, '#8A857A');
+        const author = String(c.author || '?');
         el.innerHTML = `
-          <div class="cm-head"><span class="cm-ava" style="background:${avaColor(c.author)}">${c.author[0]}</span><span class="cm-who">${c.author}</span><div class="flex1"></div><span class="cm-time">${ML.fmtAgo(c.time)}</span></div>
+          <div class="cm-head"><span class="cm-ava"></span><span class="cm-who"></span><div class="flex1"></div><span class="cm-time">${ML.esc(ML.fmtAgo(c.time))}</span></div>
           <div class="cm-text"></div>
           <div class="cm-foot">
-            ${f ? `<span class="cm-node-tag" style="color:${ML.COLOR_TEXT[color] || color};background:${color}1A"></span>` : ''}
-            ${c.replies.length ? `<span class="cm-replies">${c.replies.length} 条回复</span>` : ''}
+            ${f ? `<span class="cm-node-tag" style="color:${ML.safeColor(ML.COLOR_TEXT[color], color)};background:${color}1A"></span>` : ''}
+            ${c.replies.length ? `<span class="cm-replies">${c.replies.length | 0} 条回复</span>` : ''}
             ${c.resolved ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#16806B" stroke-width="2.2" stroke-linecap="round" style="margin-left:auto"><path d="M5 12.5l4.5 4.5L19 7"/></svg>' : ''}
           </div>`;
+        const avaEl = el.querySelector('.cm-ava');
+        avaEl.style.background = ML.safeColor(avaColor(author), '#3D4FB8');
+        avaEl.textContent = author.slice(0, 1);
+        el.querySelector('.cm-who').textContent = author;
         el.querySelector('.cm-text').textContent = c.text;
         const tag = el.querySelector('.cm-node-tag');
         if (tag && f) tag.textContent = f.node.text;
@@ -300,18 +319,31 @@
     if (!c) return;
     const pop = $('#threadPop');
     const f = ML.findNode(doc.root, c.nodeId);
+    // 作者名可能来自导入的 .mind，一律 textContent。
+    // 这里之前把 c.author 拼进 innerHTML，`<svg/onload=...>` 这种 20 字的载荷
+    // 长度和字符都能过清洗，一打开线程就执行。
     pop.innerHTML = `
       <div class="th-head">
-        <span class="cm-ava" style="background:${avaColor(c.author)};width:26px;height:26px;font-size:11px">${c.author[0]}</span>
-        <div class="th-info"><div class="th-who">${c.author}</div><div class="th-when">${ML.fmtAgo(c.time)} · 本地草稿</div></div>
+        <span class="cm-ava th-ava" style="width:26px;height:26px;font-size:11px"></span>
+        <div class="th-info"><div class="th-who"></div><div class="th-when">${ML.esc(ML.fmtAgo(c.time))} · 本地草稿</div></div>
         <span class="th-resolve">解决</span>
       </div>
       <div class="th-text"></div>
-      ${c.replies.map(r => `<div class="th-reply"><span class="cm-ava" style="background:${avaColor(r.author)}">${r.author[0]}</span><div class="th-reply-txt"></div></div>`).join('')}
+      ${c.replies.map(() => '<div class="th-reply"><span class="cm-ava th-rava"></span><div class="th-reply-txt"></div></div>').join('')}
       <div class="th-input"><input placeholder="回复…"><span class="th-send">发送</span></div>`;
+    const author = String(c.author || '?');
+    const avaEl = pop.querySelector('.th-ava');
+    avaEl.style.background = ML.safeColor(avaColor(author), '#3D4FB8');
+    avaEl.textContent = author.slice(0, 1);
+    pop.querySelector('.th-who').textContent = author;
     pop.querySelector('.th-text').textContent = c.text + (f ? '' : '');
     const rEls = pop.querySelectorAll('.th-reply-txt');
-    c.replies.forEach((r, i) => { rEls[i].textContent = r.text; });
+    const rAvas = pop.querySelectorAll('.th-reply .cm-ava');
+    c.replies.forEach((r, i) => {
+      const ra = String(r.author || '?');
+      rEls[i].textContent = r.text;
+      if (rAvas[i]) { rAvas[i].style.background = ML.safeColor(avaColor(ra), '#3D4FB8'); rAvas[i].textContent = ra.slice(0, 1); }
+    });
     pop.querySelector('.th-resolve').addEventListener('click', () => {
       c.resolved = true;
       pop.classList.add('hidden');
@@ -347,8 +379,14 @@
       el.className = 'note-card';
       el.style.background = st.bg;
       el.style.transform = `rotate(${(doc.notes.indexOf(note) % 2 ? 1.4 : -1)}deg)`;
-      el.innerHTML = `<div class="txt" style="color:${st.fg}"></div><div class="meta" style="color:${st.fg}">${note.author}${note.attachedTo ? ' · 挂在 ' + note.attachedTo : ' · 未挂载'}</div>`;
-      el.querySelector('.txt').textContent = note.text;
+      el.innerHTML = '<div class="txt"></div><div class="meta"></div>';
+      const txtEl = el.querySelector('.txt');
+      txtEl.style.color = st.fg;
+      txtEl.textContent = note.text;
+      const metaEl = el.querySelector('.meta');
+      metaEl.style.color = st.fg;
+      metaEl.textContent = String(note.author || '我')
+        + (note.attachedTo ? ' · 挂在 ' + note.attachedTo : ' · 未挂载');
       el.title = '点击定位到画布';
       el.addEventListener('click', () => {
         pn.switchToCanvasAnd(() => {
@@ -408,8 +446,16 @@
   let liveWritten = [];        // 已写入画布的节点，用于渲染标签
   let extracting = false;      // 防止抽取请求叠加
   let lastExtractSec = 0;
+  let liveSession = 0;         // 每次开/停听记、每次换文档都 +1，用来作废在途请求
+  let asrSeq = 0;              // 录音段序号
+  let asrNext = 1;             // 下一个该落地的序号
+  let asrHold = new Map();     // 先到的后续段先存着，等前面的补齐再按序提交
+  let asrInflight = new Set(); // 所有在途请求的取消控制（不止最新那一条）
   let asrOn = false;           // 识别是否真的在跑
   let asrError = '';           // 跑不起来的原因，直接显示给用户
+  let actionLog = [];          // 最近几步操作的原样记录，供「这两个/再来两个」这类指代
+  let liveUndo = [];           // 每步操作前的快照，供「不对，撤销」
+  let recentSaid = [];         // 最近几段转写，供「啊不对，是…」这类跨批次纠正
 
   pn.toggleLive = function () {
     const app = ML.app;
@@ -429,11 +475,13 @@
 
   function startLive() {
     liveSec = 0; livePaused = false;
-    recBuf = []; liveWritten = []; extracting = false; lastExtractSec = 0;
+    recBuf = []; liveWritten = []; extracting = false; lastExtractSec = 0; actionLog = []; liveUndo = []; recentSaid = [];
     asrOn = false; asrError = '';
+    liveSession++; asrSeq = 0; asrNext = 1; asrHold.clear();
+    abortAllAsr();
     $('#liveLines').innerHTML = '';
     $('#liveTags').innerHTML = '';
-    $('#liveGenText').textContent = '边听边生成 · 已写入 0 个节点';
+    $('#liveGenText').textContent = '边听边生成 · 已执行 0 步';
     $('#livePause').textContent = '暂停';
     $('#livePause').onclick = () => {
       livePaused = !livePaused;
@@ -457,9 +505,34 @@
     liveTimer = setInterval(tickLive, 1000);
   }
 
+  /** 取消所有在途转写。只取消最新一条会漏掉前面还挂着的请求。 */
+  function abortAllAsr() {
+    asrInflight.forEach(c => { try { c.abort(); } catch (e) { /* 已结束 */ } });
+    asrInflight.clear();
+  }
+
   function stopLive() {
+    stopAsr();                     // 先收尾，尾句才有机会进缓冲
+    // 停止时把攒下的最后一批交给模型，否则说完最后一句直接点停，那句就白说了
+    const tail = recBuf.join('。');
+    if (tail.length >= 6 && ML.ai.engine.ready) {
+      const docId = ML.app.doc.id;
+      const session = liveSession;
+      recBuf = [];
+      ML.ai.liveExtract(tail, ML.app.doc, { selected: '', history: historyText(), recent: '' })
+        .then(actions => {
+          if (session !== liveSession || ML.app.doc.id !== docId) return;
+          const list = actions || [];
+          const hasEdit = list.some(a => a.op !== 'undo');
+          if (hasEdit) { pushUndo(); beginTurn(); }
+          list.forEach(a => applyLiveAction(a));
+          if (hasEdit) endTurn();
+        })
+        .catch(() => { /* 收尾失败就算了，不打扰用户 */ });
+    }
+    liveSession++;                 // 之后回来的结果一律不要
+    abortAllAsr();
     clearInterval(liveTimer); liveTimer = null;
-    stopAsr();
   }
 
   /** 打开麦克风 + 16kHz 采集管线，之后 PCM 块进 feedPcm 按静音切段 */
@@ -526,16 +599,51 @@
     blocks.forEach(b => { pcm.set(b, off); off += b.length; });
 
     pushLine('转写中…', true);
-    fetch('/api/asr/transcribe', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: pcmToWav(pcm) })
+    // 三道保险：seq 防乱序、session 防「停止/换文档之后回流」、AbortController 主动取消
+    const seq = ++asrSeq;
+    const session = liveSession;
+    const ctrl = new AbortController();
+    asrInflight.add(ctrl);
+    fetch('/api/asr/transcribe', {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: pcmToWav(pcm), signal: ctrl.signal,
+    })
       .then(r => r.json())
       .then(j => {
+        if (session !== liveSession) return;
         if (!j.ok) throw new Error(j.error || '转写失败');
         asrError = '';
-        const txt = String(j.text || '').trim();
-        if (txt && recBuf[recBuf.length - 1] !== txt) { recBuf.push(txt); pushLine(txt, false); }
-        else removeInterim();
+        landSeg(seq, String(j.text || '').trim());
       })
-      .catch(e => { asrError = 'ASR：' + (e.message || e); removeInterim(); });
+      .catch(e => {
+        if (e && e.name === 'AbortError') return;
+        if (session !== liveSession) return;
+        asrError = 'ASR：' + (e.message || e);
+        landSeg(seq, '');            // 这一段废了也要占位，否则后面的永远等不到它
+      })
+      .then(() => { asrInflight.delete(ctrl); });
+  }
+
+  /** 按序提交转写结果。
+   *  第 2 段先回来时不能直接把第 1 段丢掉 —— 那是真的把用户说的话弄没了。
+   *  先存进 asrHold，等第 1 段补齐再一起按顺序落。 */
+  function landSeg(seq, text) {
+    asrHold.set(seq, text);
+    while (asrHold.has(asrNext)) {
+      const txt = asrHold.get(asrNext);
+      asrHold.delete(asrNext);
+      asrNext++;
+      if (txt && recBuf[recBuf.length - 1] !== txt) { recBuf.push(txt); pushLine(txt, false); }
+    }
+    if (!asrHold.size) removeInterim();
+    // 某一段迟迟不回来会卡住后面所有段，超时就跳过它
+    clearTimeout(landSeg._t);
+    if (asrHold.size) {
+      landSeg._t = setTimeout(() => {
+        if (!asrHold.size) return;
+        const min = Math.min(...asrHold.keys());
+        if (min > asrNext) { asrNext = min; landSeg(min, asrHold.get(min)); }
+      }, 8000);
+    }
   }
 
   function removeInterim() {
@@ -592,8 +700,8 @@
     tags.innerHTML = '';
     liveWritten.forEach(sp => {
       const t = document.createElement('span');
-      t.className = 'live-tag' + (sp.todo || /待办/.test(sp.text) ? ' todo' : '');
-      t.textContent = sp.text;
+      t.className = 'live-tag' + (sp.undo ? ' undo' : sp.del ? ' del' : (sp.todo || /待办/.test(sp.text) ? ' todo' : ''));
+      t.textContent = (sp.del ? '删除 ' : sp.undo ? '↩ ' : '') + sp.text + (sp.count > 1 ? ` +${sp.count}` : '');
       tags.appendChild(t);
     });
     if (pending) {
@@ -618,21 +726,441 @@
     return dup;
   }
 
-  function writeLiveNode(spec) {
-    if (isDuplicate(spec.text)) return;
+  /** 按文字找节点。strict=true 时（删除/改名/移动这类破坏性操作）要求命中唯一，
+   *  模糊命中多于一个就认怂返回 null —— 宁可不做，也不能改错节点。 */
+  function resolveNode(name, strict) {
     const doc = ML.app.doc;
-    let branch = doc.root.children.find(b => b.text.includes(spec.branch) || spec.branch.includes(b.text));
-    if (!branch) { branch = ML.node(spec.branch); doc.root.children.push(branch); }
-    branch.children.push(ML.node(spec.text));
-    branch.collapsed = false;
-    ML.commit('实时听记写入节点', { skipHistory: true });
-    liveWritten.push(spec);
-    $('#liveGenText').textContent = `边听边生成 · 已写入 ${liveWritten.length} 个节点`;
-    renderLiveTags(false);
-    ML.toast({ msg: '实时听记：新节点已挂到「' + branch.text + '」', ava: '记', avaColor: '#16806B' });
+    const want = normalize(name);
+    if (!want) return null;
+    const exact = []; const loose = [];
+    ML.walk(doc.root, nd => {
+      const k = normalize(nd.text);
+      if (k === want) { exact.push(nd); return; }
+      if (k.length >= 2 && (k.includes(want) || want.includes(k))) loose.push(nd);
+    });
+    // 同名节点不止一个时，破坏性操作宁可不做 —— 之前默认选第一个，删错了都不知道
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) {
+      if (strict) { ML.toast({ msg: `有 ${exact.length} 个节点都叫「${name}」，请先选中要操作的那个` }); return null; }
+      return exact[0];
+    }
+    if (!loose.length) return null;
+    if (strict && loose.length > 1) return null;      // 模糊命中有歧义，不动手
+    return loose[0];
+  }
+  const resolveParent = name => resolveNode(name, false);
+
+  /** 展开到根，免得新节点藏在折叠分支里看不见 */
+  function revealTo(node) {
+    const doc = ML.app.doc;
+    for (let p = node; p; p = (ML.findNode(doc.root, p.id) || {}).parent) p.collapsed = false;
   }
 
-  /** 每隔一段时间把攒下的转写交给模型抽要点 */
+  // 人是按「一句话」思考的：一句话可能拆成删+删+加三个动作，
+  // 撤销和日志都必须以这一整句为单位，否则「撤销」只退回最后一个动作。
+  let turnOps = null;          // 当前这句话已执行的动作，null 表示不在一轮里
+
+  function beginTurn() { turnOps = []; }
+  function endTurn() {
+    if (turnOps && turnOps.length) {
+      actionLog.push({ ops: turnOps });
+      if (actionLog.length > 4) actionLog.shift();
+    } else if (turnOps) {
+      liveUndo.pop();          // 这一轮什么都没做成，别留个空快照
+    }
+    turnOps = null;
+  }
+
+  function liveLog(spec, msg, record) {
+    liveWritten.push(spec);
+    if (record && turnOps) turnOps.push(record);
+    $('#liveGenText').textContent = `边听边生成 · 已执行 ${liveWritten.length} 步`;
+    renderLiveTags(false);
+    ML.toast({ msg: '实时听记：' + msg, ava: '记', avaColor: '#16806B' });
+  }
+
+  /** 把操作日志写成模型能直接引用的人话（一句话一条） */
+  function describeOp(r) {
+    if (r.op === 'add') return `在「${r.parent}」下新增了 ${r.nodes.map(t => '「' + t + '」').join('、')}`;
+    if (r.op === 'delete') return `删除了「${r.nodes[0]}」`;
+    if (r.op === 'rename') return `把「${r.from}」改名为「${r.nodes[0]}」`;
+    if (r.op === 'move') return `把「${r.nodes[0]}」挪到「${r.parent}」下`;
+    if (r.op === 'reorder') return `调整了「${r.nodes[0]}」的顺序`;
+    if (r.op === 'fold') return `折叠/展开了「${r.nodes[0]}」`;
+    if (r.op === 'focus') return `定位到「${r.nodes[0]}」`;
+    if (r.op === 'color') return `给「${r.nodes[0]}」换了配色`;
+    if (r.op === 'ai') return `让 Copilot 做了「${r.nodes[0]}」`;
+    if (r.op === 'doc') return `文档操作：「${r.nodes[0]}」`;
+    if (r.op === 'sticky') return `贴了便签「${r.nodes[0]}」`;
+    if (r.op === 'split') return `在「${r.parent}」下把一个节点拆成了 ${r.nodes.map(t => '「' + t + '」').join('、')}`;
+    if (r.op === 'merge') return `合并成了「${r.nodes[0]}」`;
+    return r.op;
+  }
+  function historyText() {
+    if (!actionLog.length) return '';
+    return actionLog.map((turn, i) => {
+      const when = i === actionLog.length - 1 ? '最近一步' : `倒数第 ${actionLog.length - i} 步`;
+      return `${when}：${turn.ops.map(describeOp).join('；')}`;
+    }).join('\n');
+  }
+
+  /** 每步操作前留一份快照，「不对，撤销」时能整步退回。
+   *  必须连 docId 一起记：否则语音「新开一张图」之后再说「撤销」，
+   *  会把上一份文档的 root 覆盖进新文档。
+   *  快照的是整份文档而不只是 root —— 便签、评论、文档名这些非 root 的改动
+   *  否则撤不回来。 */
+  function snapshotDoc(doc) {
+    return JSON.stringify({
+      name: doc.name, folder: doc.folder, starred: !!doc.starred,
+      root: doc.root, notes: doc.notes || [], comments: doc.comments || [],
+    });
+  }
+  function pushUndo() {
+    liveUndo.push({ docId: ML.app.doc.id, snap: snapshotDoc(ML.app.doc) });
+    if (liveUndo.length > 10) liveUndo.shift();
+  }
+
+  /** 切换文档时调用：撤销栈与操作日志都不跨文档 */
+  pn.onDocSwitch = function (nextId) {
+    if (nextId === (ML.app.doc && ML.app.doc.id)) return;
+    asrHold.clear(); asrNext = asrSeq + 1;
+    liveUndo = [];
+    actionLog = [];
+    turnOps = null;
+    recBuf = [];
+    aiEpoch++;                 // 作废进行中的 AI 请求
+    liveSession++;             // 作废在途的转写与抽取，别写到新文档里
+    abortAllAsr();
+  };
+
+  // 模型偶尔会把指代词原样填进 target/parent，落到前端就是乱改节点
+  const PRONOUN = /^(这个|那个|它|他|这条|那条|这块|那块|这里|那里|刚说的|刚才那个|上面那个)$/;
+
+  /** 执行一条模型给出的操作；返回是否真的改动了导图 */
+  function applyLiveAction(a) {
+    const doc = ML.app.doc;
+    if (PRONOUN.test(normalize(a.target || '')) || PRONOUN.test(normalize(a.parent || ''))) return false;
+
+    if (a.op === 'add' || a.op === 'note') {
+      const texts = a.op === 'add' ? a.items : [a.text];
+      const fresh = texts.filter(t => !isDuplicate(t));
+      if (!fresh.length) return false;
+      let parent = resolveParent(a.parent);
+      if (!parent) {
+        // 模型点名的父节点不在图里。凭空建一个同名分支风险太大（很可能是听错的词），
+        // 挂到中心主题下并明确告知，用户一眼能看出来、也好改。
+        parent = doc.root;
+        if (a.parent) ML.toast({ msg: `没找到「${a.parent}」，已挂到中心主题下` });
+      }
+      fresh.forEach(t => parent.children.push(ML.node(t)));
+      revealTo(parent);
+      ML.commit('听记：新增 ' + fresh.length + ' 个节点', { skipHistory: true });
+      liveLog({ text: fresh[0], todo: a.todo, count: fresh.length },
+        fresh.length > 1
+          ? `在「${parent.text}」下新增 ${fresh.length} 个节点`
+          : `「${fresh[0]}」已挂到「${parent.text}」`,
+        { op: 'add', parent: parent.text, nodes: fresh });
+      return true;
+    }
+
+    if (a.op === 'delete') {
+      const target = resolveNode(a.target, true);
+      if (!target) return false;
+      const f = ML.findNode(doc.root, target.id);
+      if (!f || !f.parent) return false;                       // 根节点不给删
+      const n = ML.countNodes(target);
+      // 先给「删之前」拍快照再动手 —— 听记平时用 skipHistory，
+      // 不先存一份的话语音误删就真找不回来了
+      ML.snapshotHistory('删除「' + target.text + '」之前');
+      f.parent.children = f.parent.children.filter(c => c.id !== target.id);
+      if (ML.app.sel === target.id) ML.app.sel = null;
+      ML.commit('听记：删除「' + target.text + '」', { skipHistory: true });
+      liveLog({ text: target.text, del: true },
+        n > 1 ? `已删除「${target.text}」及其 ${n - 1} 个子节点` : `已删除「${target.text}」`,
+        { op: 'delete', nodes: [target.text] });
+      return true;
+    }
+
+    if (a.op === 'rename') {
+      const target = resolveNode(a.target, true);
+      if (!target || normalize(target.text) === normalize(a.text)) return false;
+      const old = target.text;
+      ML.snapshotHistory('重命名「' + old + '」之前');
+      target.text = a.text;
+      revealTo(target);
+      ML.commit('听记：重命名「' + old + '」', { skipHistory: true });
+      liveLog({ text: a.text }, `「${old}」已改为「${a.text}」`,
+        { op: 'rename', from: old, nodes: [a.text] });
+      return true;
+    }
+
+    if (a.op === 'undo') {
+      if (!liveUndo.length) { ML.toast({ msg: '实时听记：没有可撤销的操作' }); return false; }
+      const top = liveUndo[liveUndo.length - 1];
+      if (top.docId !== doc.id) {     // 快照属于别的文档，绝不能往这份上盖
+        ML.toast({ msg: '实时听记：可撤销的操作不属于当前文档' });
+        return false;
+      }
+      liveUndo.pop();
+      const prev = JSON.parse(top.snap);
+      ML.snapshotHistory('撤销之前');
+      doc.root = prev.root;
+      doc.notes = prev.notes;
+      doc.comments = prev.comments;
+      doc.name = prev.name;
+      doc.folder = prev.folder;
+      doc.starred = prev.starred;
+      ML.pruneOrphanComments(doc);
+      ML.app.sel = null;
+      ML.updateTitlebar();
+      ML.commit('听记：撤销上一步', { skipHistory: true });
+      const undone = actionLog.pop();
+      liveWritten.push({ text: undone ? undone.ops.map(describeOp).join('；').slice(0, 24) : '上一步', undo: true });
+      $('#liveGenText').textContent = `边听边生成 · 已执行 ${liveWritten.length} 步`;
+      renderLiveTags(false);
+      ML.toast({ msg: '实时听记：已撤销「' + (undone ? undone.ops.map(describeOp).join('；') : '上一步') + '」', ava: '撤', avaColor: '#B8801E' });
+      return true;
+    }
+
+    if (a.op === 'reorder') {
+      const target = resolveNode(a.target, true);
+      if (!target) return false;
+      const f = ML.findNode(doc.root, target.id);
+      if (!f || !f.parent || f.parent.children.length < 2) return false;
+      const sibs = f.parent.children;
+      const from = sibs.indexOf(target);
+      let to;
+      if (a.to === 'first') to = 0;
+      else if (a.to === 'last') to = sibs.length - 1;
+      else {
+        const anchor = resolveNode(a.anchor, true);
+        const ai2 = anchor ? sibs.indexOf(anchor) : -1;
+        if (ai2 < 0) return false;                             // 参照节点不是兄弟，放弃
+        to = a.to === 'after' ? ai2 : ai2 - (from < ai2 ? 1 : 0);
+      }
+      if (to === from) return false;
+      sibs.splice(from, 1);
+      sibs.splice(Math.max(0, Math.min(sibs.length, to)), 0, target);
+      ML.commit('听记：重排「' + target.text + '」', { skipHistory: true });
+      liveLog({ text: target.text }, `「${target.text}」已移到第 ${sibs.indexOf(target) + 1} 位`,
+        { op: 'reorder', nodes: [target.text] });
+      return true;
+    }
+
+    if (a.op === 'fold') {
+      const target = resolveNode(a.target, true);
+      if (!target || !target.children.length) return false;
+      if (!!target.collapsed === !!a.collapsed) return false;   // 本来就是这个状态
+      target.collapsed = !!a.collapsed;
+      if (!target.collapsed) revealTo(target);
+      ML.commit('听记：' + (a.collapsed ? '折叠' : '展开') + '「' + target.text + '」', { skipHistory: true });
+      liveLog({ text: target.text }, `「${target.text}」已${a.collapsed ? '折叠' : '展开'}`,
+        { op: 'fold', nodes: [target.text] });
+      return true;
+    }
+
+    if (a.op === 'focus') {
+      const target = resolveNode(a.target, true);
+      if (!target) return false;
+      revealTo(target);
+      ML.setView('canvas');
+      ML.select(target.id);
+      ML.canvas.centerNode(target.id);
+      liveLog({ text: target.text }, `已定位到「${target.text}」`, { op: 'focus', nodes: [target.text] });
+      return true;   // 只是选中，不算改动内容，所以不 commit
+    }
+
+    if (a.op === 'color') {
+      const target = resolveNode(a.target, true);
+      if (!target) return false;
+      // 颜色挂在一级分支上，先找到它所属的那一支
+      let branch = doc.root.children.find(b => b.id === target.id);
+      if (!branch) {
+        doc.root.children.forEach(b => {
+          ML.walk(b, nd => { if (nd.id === target.id) { branch = b; return false; } });
+        });
+      }
+      if (!branch) return false;
+      const NAMED = { '红': '#D8563C', '蓝': '#3D4FB8', '绿': '#16806B', '黄': '#B8801E', '紫': '#7E4C97' };
+      const key = Object.keys(NAMED).find(k => String(a.color || '').includes(k));
+      if (key) branch.color = NAMED[key];
+      else {
+        const cur = ML.COLORS.indexOf(branch.color || '');
+        branch.color = ML.COLORS[(cur + 1) % ML.COLORS.length];
+      }
+      ML.commit('听记：给「' + branch.text + '」换色', { skipHistory: true });
+      liveLog({ text: branch.text }, `「${branch.text}」已换成${key ? key + '色' : '下一个配色'}`,
+        { op: 'color', nodes: [branch.text] });
+      return true;
+    }
+
+    if (a.op === 'split') {
+      const target = resolveNode(a.target, true);
+      if (!target) return false;
+      const f = ML.findNode(doc.root, target.id);
+      if (!f || !f.parent) return false;
+      const fresh = a.items.filter(t => normalize(t) !== normalize(target.text));
+      if (fresh.length < 2) return false;
+      ML.snapshotHistory('拆分「' + target.text + '」之前');
+      const idx = f.parent.children.indexOf(target);
+      const made = fresh.map(t => ML.node(t));
+      made[0].children = target.children;          // 原有子节点跟着第一个走，别丢
+      f.parent.children.splice(idx, 1, ...made);
+      revealTo(f.parent);
+      ML.commit('听记：拆分「' + target.text + '」', { skipHistory: true });
+      liveLog({ text: made[0].text, count: made.length },
+        `「${target.text}」已拆成 ${made.length} 个：${fresh.join('、')}`,
+        { op: 'split', parent: f.parent.text, nodes: fresh });
+      return true;
+    }
+
+    if (a.op === 'merge') {
+      const nodes = a.targets.map(t => resolveNode(t, true)).filter(Boolean);
+      if (nodes.length < 2) return false;
+      const uniq = [...new Map(nodes.map(n => [n.id, n])).values()];
+      if (uniq.length < 2) return false;
+      const parents = uniq.map(n => (ML.findNode(doc.root, n.id) || {}).parent);
+      if (parents.some(p => !p) || new Set(parents.map(p => p.id)).size > 1) {
+        ML.toast({ msg: '只能合并同一层级下的节点' });
+        return false;
+      }
+      const parent = parents[0];
+      ML.snapshotHistory('合并之前');
+      const idx = Math.min(...uniq.map(n => parent.children.indexOf(n)));
+      const kids = uniq.flatMap(n => n.children);
+      const name = a.text || uniq.map(n => n.text).join(' / ').slice(0, 24);
+      const merged = ML.node(name, kids);
+      const ids = new Set(uniq.map(n => n.id));
+      parent.children = parent.children.filter(c => !ids.has(c.id));
+      parent.children.splice(Math.max(0, Math.min(idx, parent.children.length)), 0, merged);
+      revealTo(merged);
+      ML.commit('听记：合并为「' + name + '」', { skipHistory: true });
+      liveLog({ text: name },
+        `${uniq.map(n => '「' + n.text + '」').join('、')} 已合并为「${name}」`,
+        { op: 'merge', nodes: [name] });
+      return true;
+    }
+
+    if (a.op === 'doc') {
+      const byName = n => {
+        const w = normalize(n);
+        if (!w) return null;
+        return ML.app.docs.find(d => normalize(d.name) === w)
+          || ML.app.docs.find(d => normalize(d.name).includes(w) || w.includes(normalize(d.name)));
+      };
+      if (a.act === 'library') { ML.setView('library'); liveLog({ text: '文件库' }, '已打开文件库', { op: 'doc', nodes: ['文件库'] }); return true; }
+      // new / open 会换文档，撤销栈在 onDocSwitch 里清空，不能算进当前这一轮
+      if (a.act === 'new') {
+        ML.createDoc({ rootText: a.name || '中心主题', name: a.name || '未命名', msg: '已新建「' + (a.name || '未命名') + '」' });
+        liveLog({ text: a.name || '未命名' }, `已新开一张「${a.name || '未命名'}」`, { op: 'doc', nodes: [a.name || '未命名'] });
+        return true;
+      }
+      if (a.act === 'open') {
+        const d = byName(a.name);
+        if (!d) { ML.toast({ msg: '没找到叫「' + a.name + '」的文档' }); return false; }
+        ML.openDoc(d.id); ML.setView('canvas');
+        liveLog({ text: d.name }, `已打开「${d.name}」`, { op: 'doc', nodes: [d.name] });
+        return true;
+      }
+      if (a.act === 'rename') {
+        if (!a.name) return false;
+        const old = ML.app.doc.name;
+        ML.app.doc.name = a.name;
+        ML.app.doc.updated = Date.now();
+        ML.store.putDoc(ML.app.doc);
+        ML.updateTitlebar();
+        pn.refreshSideOutline();
+        liveLog({ text: a.name }, `文档已从「${old}」改名为「${a.name}」`, { op: 'doc', nodes: [a.name] });
+        return true;
+      }
+      if (a.act === 'star') {
+        ML.app.doc.starred = !ML.app.doc.starred;
+        ML.store.putDoc(ML.app.doc);
+        ML.updateTitlebar();
+        liveLog({ text: ML.app.doc.name }, ML.app.doc.starred ? '已收藏这张图' : '已取消收藏', { op: 'doc', nodes: [ML.app.doc.name] });
+        return true;
+      }
+      if (a.act === 'export') {
+        ML.exportDoc();
+        liveLog({ text: ML.app.doc.name }, '已导出 .mind', { op: 'doc', nodes: [ML.app.doc.name] });
+        return true;
+      }
+      return false;
+    }
+
+    if (a.op === 'sticky') {
+      if (isDuplicate(a.text)) return false;
+      const near = a.attachedTo ? resolveNode(a.attachedTo, false) : null;
+      ML.canvas.addSticky(a.text, near ? near.text : '');
+      liveLog({ text: a.text.slice(0, 16), note: true },
+        near ? `便签已贴在「${near.text}」旁` : '已贴一张便签',
+        { op: 'sticky', nodes: [a.text.slice(0, 16)] });
+      return true;
+    }
+
+    if (a.op === 'ai') {
+      const TASK = {
+        summarize: ['总结这张图', () => ML.ai.summarize(doc)],
+        missing: ['找出缺失分支', () => ML.ai.findMissing(doc)],
+        conclusions: ['生成会议结论', () => ML.ai.conclusions(doc)],
+      };
+      if (a.task === 'script') {
+        ML.ai.script(doc).then(t => ML.showScript(t)).catch(e => ML.toast({ msg: '讲稿失败：' + (e.message || e) }));
+        liveLog({ text: 'AI 讲稿' }, '正在生成讲稿…', { op: 'ai', nodes: ['讲稿'] });
+        return true;
+      }
+      const t = TASK[a.task];
+      if (!t) return false;
+      ML.panels.runAi(t[0], t[1]);                              // 结果落到右侧 Copilot 面板
+      liveLog({ text: t[0] }, `Copilot 正在「${t[0]}」`, { op: 'ai', nodes: [t[0]] });
+      return true;
+    }
+
+    if (a.op === 'move') {
+      const target = resolveNode(a.target, true);
+      const parent = resolveNode(a.parent, true);
+      if (!target || !parent || target.id === parent.id) return false;
+      let bad = false;                                          // 不能挪进自己的子树
+      ML.walk(target, nd => { if (nd.id === parent.id) { bad = true; return false; } });
+      if (bad) return false;
+      const f = ML.findNode(doc.root, target.id);
+      if (!f || !f.parent) return false;
+      if (f.parent.id === parent.id) return false;              // 已经在那儿了
+      ML.snapshotHistory('移动「' + target.text + '」之前');
+      f.parent.children = f.parent.children.filter(c => c.id !== target.id);
+      parent.children.push(target);
+      revealTo(parent);
+      ML.commit('听记：移动「' + target.text + '」', { skipHistory: true });
+      liveLog({ text: target.text }, `「${target.text}」已挪到「${parent.text}」下`,
+        { op: 'move', parent: parent.text, nodes: [target.text] });
+      return true;
+    }
+
+    return false;
+  }
+
+  pn.__applyLiveAction = applyLiveAction;
+  pn.__landSeg = landSeg;                     // 供测试驱动乱序场景
+  pn.__recBuf = () => recBuf;
+  pn.__resetAsrOrder = () => { asrSeq = 0; asrNext = 1; asrHold.clear(); recBuf = []; };
+  pn.__maybeExtractNow = chunk => {          // 供测试直接驱动一次抽取，逻辑与生产同源
+    recBuf = [chunk]; lastExtractSec = -999; liveSec = 0; extracting = false;
+    maybeExtract();
+    return new Promise(r => setTimeout(r, 1200));
+  };
+  pn.__runTurn = acts => {                 // 与生产同一条轮次逻辑，供测试驱动
+    const hasEdit = acts.some(a => a.op !== 'undo');
+    if (hasEdit) { pushUndo(); beginTurn(); }
+    let n = 0; acts.forEach(a => { if (applyLiveAction(a)) n++; });
+    if (hasEdit) endTurn();
+    return n;
+  };
+  pn.__liveCtx = () => {
+    const f = ML.app.sel && ML.findNode(ML.app.doc.root, ML.app.sel);
+    return { selected: f ? f.node.text : '', history: historyText(), recent: recentSaid.slice(-2).join(' / ') };
+  };   // 供自动化测试直接驱动，生产路径不用
+
+  /** 每隔一段时间把攒下的转写交给模型翻译成操作 */
   function maybeExtract() {
     if (extracting || !ML.ai.engine.ready) return;
     if (!recBuf.length) return;
@@ -643,11 +1171,29 @@
     lastExtractSec = liveSec;
     extracting = true;
     renderLiveTags(true);
-    ML.ai.liveExtract(chunk, ML.app.doc)
-      .then(nodes => {
-        const before = liveWritten.length;
-        (nodes || []).forEach(writeLiveNode);
-        if (liveWritten.length === before) renderLiveTags(false);   // 全被判重就把「生成中」收掉
+    const selFound = ML.app.sel && ML.findNode(ML.app.doc.root, ML.app.sel);
+    const ctx = {
+      selected: selFound ? selFound.node.text : '',
+      history: historyText(),
+      recent: recentSaid.slice(-2).join(' / '),
+    };
+    recentSaid.push(chunk);
+    if (recentSaid.length > 4) recentSaid.shift();
+    const docId = ML.app.doc.id;      // 结果回来时必须还是这份文档
+    const session = liveSession;
+    ML.ai.liveExtract(chunk, ML.app.doc, ctx)
+      .then(actions => {
+        if (session !== liveSession || ML.app.doc.id !== docId) {
+          ML.toast({ msg: '已切换文档，上一份的听记结果已丢弃' });   // A 的迟到结果不能落到 B
+          return;
+        }
+        const list = actions || [];
+        const hasEdit = list.some(a => a.op !== 'undo');
+        if (hasEdit) { pushUndo(); beginTurn(); }   // 一句话一个撤销点
+        let changed = false;
+        list.forEach(a => { if (applyLiveAction(a)) changed = true; });
+        if (hasEdit) endTurn();
+        if (!changed) renderLiveTags(false);        // 全没落地就把「生成中」收掉
       })
       .catch(e => { renderLiveTags(false); ML.ai.engine.lastError = String(e.message || e); })
       .then(() => { extracting = false; });

@@ -14,19 +14,33 @@
 
   <!-- ======= 顶部标题栏 ======= -->
   <header class="titlebar">
-    <div class="traffic">
-      <span class="dot dot-r"></span><span class="dot dot-y"></span><span class="dot dot-g"></span>
-    </div>
+    <button class="brand" id="brandHome" title="回到文件库">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="5" cy="12" r="2.2"/><circle cx="18" cy="6.5" r="2.2"/><circle cx="18" cy="17.5" r="2.2"/><path d="M7.2 11.2l8.7-4M7.2 12.8l8.7 4"/></svg>
+      <span>MindLocal</span>
+    </button>
+    <button class="tb-back hidden" id="tbBack" title="返回文件库">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 5l-7 7 7 7"/></svg>
+      文件库
+    </button>
     <div class="titlebar-center">
-      <span class="doc-title" id="tbDocName">未命名.mind</span>
-      <span class="doc-path mono" id="tbDocPath">~/Documents/Mind/</span>
+      <button class="doc-switch" id="tbDocSwitch" title="切换文档（Ctrl+P）">
+        <span class="doc-folder" id="tbDocFolder">未分类</span>
+        <span class="doc-sep">/</span>
+        <span class="doc-title" id="tbDocName">未命名</span>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+      <button class="doc-star" id="tbDocStar" title="收藏">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3.6l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.8l5.9-.8z"/></svg>
+      </button>
+    </div>
+    <div class="doc-views hidden" id="tbDocViews">
+      <span class="dv-ink" id="dvInk"></span>
+      <button class="dv-btn active" data-docview="canvas">画布</button>
+      <button class="dv-btn" data-docview="outline">大纲</button>
+      <button class="dv-btn" data-docview="present">演示</button>
     </div>
     <div class="titlebar-right">
-      <div class="save-chip" id="tbSaveChip"><span class="pulse-dot"></span><span id="tbSaveText">本地 · 已保存</span></div>
-      <div class="cloud-chip" id="tbCloudChip">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 3l18 18M18 10h1a4 4 0 011.9 7.5M6.7 6.7A4.5 4.5 0 005 15h9"></path></svg>
-        <span id="tbCloudText">云同步已关闭</span>
-      </div>
+      <div class="save-chip" id="tbSaveChip"><span class="pulse-dot"></span><span id="tbSaveText">已保存</span></div>
     </div>
   </header>
 
@@ -35,27 +49,22 @@
     <!-- ======= 左侧导航栏 ======= -->
     <nav class="rail">
       <div class="rail-thumb" id="railThumb"></div>
-      <button class="rail-btn" data-view="canvas" title="画布">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="2.5" y="9.5" width="6" height="5" rx="1.5"/><rect x="15.5" y="3.5" width="6" height="5" rx="1.5"/><rect x="15.5" y="15.5" width="6" height="5" rx="1.5"/><path d="M8.5 12h3.5v-6h3.5M12 12v6h3.5"/></svg>
-      </button>
-      <button class="rail-btn" data-view="outline" title="大纲">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6h16M8 11h12M8 16h12M4 11h.01M4 16h.01"/></svg>
-      </button>
-      <button class="rail-btn" data-view="present" title="演示">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></svg>
-      </button>
-      <button class="rail-btn" data-view="library" title="文件库">
+      <button class="rail-btn" data-view="library" title="文件库 —— 所有导图">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 7.5A2 2 0 015 5.5h3.6l1.8 2.2H19a2 2 0 012 2v7.3a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
+        <span class="rail-label">文件库</span>
       </button>
       <button class="rail-btn" data-view="templates" title="模板">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>
+        <span class="rail-label">模板</span>
       </button>
-      <button class="rail-btn" data-view="mcp" title="MCP 连接">
+      <button class="rail-btn" data-view="mcp" title="MCP 连接（演示）">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 3v6M12 15v6M5 7l4 4M15 13l4 4M5 17l4-4M15 11l4-4"/><circle cx="12" cy="12" r="2.6"/></svg>
+        <span class="rail-label">连接</span>
       </button>
       <div class="rail-spacer"></div>
-      <button class="rail-btn rail-dim" data-view="sync" title="同步与设置">
+      <button class="rail-btn rail-dim" data-view="sync" title="存储与设置">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
+        <span class="rail-label">设置</span>
       </button>
     </nav>
 
@@ -65,7 +74,7 @@
       <aside class="doc-side">
         <div class="doc-side-head">
           <div class="doc-side-name" id="sideDocName">未命名</div>
-          <div class="doc-side-meta mono" id="sideDocMeta">— · 本地 · 无冲突</div>
+          <div class="doc-side-meta mono" id="sideDocMeta">—</div>
         </div>
         <div class="doc-side-body">
           <div class="side-label">大纲</div>
@@ -75,7 +84,7 @@
         </div>
         <div class="doc-side-foot">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 4v10M8 10l4 4 4-4M5 19h14"/></svg>
-          全部内容存在本机
+          文档存在这台浏览器
         </div>
       </aside>
 
@@ -169,7 +178,7 @@
         <div class="sp-head">
           <span class="sp-logo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg></span>
           <span class="sp-title">协作面板</span>
-          <span class="sp-badge" id="spBadge">本地规则</span>
+          <span class="sp-badge" id="spBadge">AI 未连接</span>
           <div class="flex1"></div>
           <button class="sp-close" id="spClose"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
@@ -222,18 +231,26 @@
     <!-- ======= 文件库视图 ======= -->
     <div class="view view-library hidden" data-view-panel="library">
       <aside class="lib-side">
-        <div class="side-label">本机</div>
+        <div class="lib-side-head">
+          <span class="side-label" style="padding:0">文件夹</span>
+          <button class="lib-newfolder" id="btnNewFolder" title="新建文件夹">+</button>
+        </div>
         <div class="lib-tree" id="libTree"></div>
-        <div class="side-label" style="padding-top:18px">云（可选）</div>
-        <div class="lib-item lib-dim">未连接 · 点击开启</div>
         <div class="flex1"></div>
-        <div class="lib-disk mono" id="libDisk">磁盘 · 0 个 .mind</div>
+        <div class="lib-disk mono" id="libDisk">0 个文档</div>
       </aside>
       <div class="lib-main">
         <div class="lib-toolbar">
-          <span class="mono lib-path" id="libPath">~/Documents/Mind</span>
+          <span class="lib-path" id="libPath">全部文档</span>
+          <span class="lib-count" id="libCount"></span>
           <div class="flex1"></div>
-          <input class="lib-search" id="libSearch" placeholder="搜索节点内容（本地全文）">
+          <select class="lib-sort" id="libSort">
+            <option value="updated">最近修改</option>
+            <option value="created">创建时间</option>
+            <option value="name">名称</option>
+            <option value="size">节点数</option>
+          </select>
+          <input class="lib-search" id="libSearch" placeholder="搜索标题与节点内容">
           <button class="btn-ghost" id="btnImport">导入 .mind</button>
           <button class="btn-ghost" id="btnLibBlank">新建空白</button>
           <button class="btn-dark" id="btnLibNew">新建 · 一句话生成</button>
@@ -273,20 +290,16 @@
     <!-- ======= 存储与同步视图 ======= -->
     <div class="view view-sync hidden" data-view-panel="sync">
       <div class="tpl-head">
-        <div class="tpl-title">存储与同步</div>
-        <div class="tpl-sub">文件永远先落到本机磁盘。云只是把它复制出去。</div>
+        <div class="tpl-title">存储与设置</div>
+        <div class="tpl-sub">文档存在这台浏览器里。换设备或清缓存前记得导出备份。</div>
       </div>
       <div class="sync-col">
         <div class="sync-card">
-          <div class="sync-row">
-            <div class="flex1"><div class="sync-name">云同步</div><div class="sync-desc">默认关闭。开启后仅上传你勾选的文件夹。</div></div>
-            <button class="switch" id="swCloud"><span class="knob"></span></button>
-          </div>
+          <div class="sync-row"><div class="flex1"><div class="sync-name">存储</div><div class="sync-desc" id="storageDesc">正在统计…</div></div><button class="btn-ghost btn-s" id="btnExportAll">导出全部备份</button></div>
           <div class="sync-div"></div>
-          <div class="sync-row"><div class="flex1"><div class="sync-name-s">本地存储位置</div><div class="sync-desc mono">浏览器本地存储 (localStorage)</div></div><button class="btn-ghost btn-s" id="btnExportAll">导出全部</button></div>
+          <div class="sync-row"><div class="flex1"><div class="sync-name-s">导入备份</div><div class="sync-desc">选择之前导出的 .json 备份，合并进当前文库</div></div><button class="btn-ghost btn-s" id="btnImportAll">导入</button></div>
           <div class="sync-row"><div class="flex1"><div class="sync-name-s">实时听记（ASR）</div><div class="sync-desc" id="asrDesc">硅基流动 TeleSpeechASR（云端转写）</div></div><button class="btn-ghost btn-s" id="btnAsrCheck">检测</button></div>
-          <div class="sync-row"><div class="flex1"><div class="sync-name-s">本地版本历史</div><div class="sync-desc" id="histStat">保留 20 步 · 当前 0 条</div></div><button class="btn-ghost btn-s" id="btnClearHist">清空</button></div>
-          <div class="sync-row"><div class="flex1"><div class="sync-name-s">冲突处理</div><div class="sync-desc">本地为准，远端另存为副本</div></div><button class="btn-ghost btn-s">切换</button></div>
+          <div class="sync-row"><div class="flex1"><div class="sync-name-s">版本历史</div><div class="sync-desc" id="histStat">保留 20 步 · 当前 0 条</div></div><button class="btn-ghost btn-s" id="btnClearHist">清空</button></div>
         </div>
         <div class="sync-card sync-row">
           <div class="flex1"><div class="sync-name">AI 服务</div><div class="sync-desc" id="aiStatusDesc">正在探测…</div></div>
@@ -327,7 +340,7 @@
           <span class="chip-s" id="genTone" data-v="简洁">语气 简洁</span>
           <span class="chip-s chip-mcp">引用 Notion + Linear（MCP）</span>
           <div class="flex1"></div>
-          <span class="gen-eta" id="genEta">本地规则草稿</span>
+          <span class="gen-eta" id="genEta">等待生成…</span>
         </div>
       </div>
       <div class="gen-body">
@@ -371,9 +384,11 @@
   <!-- ======= Toast ======= -->
   <div class="toast-wrap" id="toastWrap"></div>
 
+  <input type="file" id="fileImportAll" accept=".json" hidden>
   <input type="file" id="fileImport" accept=".mind,.json" style="display:none">
 </div>
 
+<script src="js/store.js"></script>
 <script src="js/data.js"></script>
 <script src="js/layout.js"></script>
 <script src="js/ai.js"></script>

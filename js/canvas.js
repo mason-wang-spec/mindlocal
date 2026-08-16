@@ -15,12 +15,20 @@
     minimapSvg = $('#minimapSvg'); nodeFloat = $('#nodeFloat');
     bindPanZoom();
     bindFloatBar();
+    bindMinimap();
   };
 
   // ================= 渲染 =================
+  let rendering = false;
+  let colorMap = new Map();          // 节点 id → 所属一级分支色，每次渲染算一次
+  const nodeColor = id => (colorMap.has(id) ? colorMap.get(id) : ML.branchColor(ML.app.doc, id));
+  cv.nodeColor = nodeColor;
+
   cv.render = function () {
     const app = ML.app, doc = app.doc;
     if (!doc) return;
+    rendering = true;
+    colorMap = ML.branchColorMap(doc);
     const lay = (lastLayout = ML.layout(doc));
     stage.style.width = lay.width + 'px';
     stage.style.height = lay.height + 'px';
@@ -36,18 +44,18 @@
       for (const c of node.children) {
         const p2 = lay.positions.get(c.id);
         if (!p1 || !p2) continue;
-        const color = ML.branchColor(doc, c.id) || '#7E4C97';
+        const color = ML.safeColor(nodeColor(c.id), '#7E4C97');
         const w = depth === 0 ? 2.6 : depth === 1 ? 1.9 : 1.6;
         paths += `<path d="${ML.edgePath(p1, p2, app.settings.linkStyle)}" stroke="${color}" stroke-width="${w}" fill="none" stroke-linecap="round"/>`;
       }
     });
     // AI 建议节点的虚线连线
     if (app.inline && app.inline.shown) {
-      const p1 = lay.positions.get(app.inline.nodeId);
-      if (p1) app.inline.suggestions.forEach((s, i) => {
-        const p2 = suggestionPos(p1, i);
-        paths += `<path d="${ML.edgePath(p1, p2, '手绘')}" stroke="#16806B" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-dasharray="5 6" opacity=".75" style="animation:ml-dash 1.2s linear infinite"/>`;
-      });
+      const a = inlineAnchor(lay, app.inline.nodeId);
+      if (a) {
+        const x0 = a.node.x + a.node.w, y0 = a.node.y + a.node.h / 2;
+        paths += `<path d="M${x0},${y0} C${x0 + 14},${y0} ${a.x - 14},${a.y} ${a.x},${a.y}" stroke="#16806B" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-dasharray="5 6" opacity=".7" style="animation:ml-dash 1.2s linear infinite"/>`;
+      }
     }
     edgeSvg.innerHTML = `<g>${paths}</g>`;
 
@@ -64,7 +72,7 @@
       el.style.height = p.h + 'px';
       el.style.minWidth = p.w + 'px';
 
-      const color = ML.branchColor(doc, node.id);
+      const color = nodeColor(node.id);
       if (depth === 1 && color) {
         el.style.background = hexA(color, .09);
         el.style.borderColor = hexA(color, .45);
@@ -99,7 +107,8 @@
       if (cms.length) {
         const badge = document.createElement('span');
         badge.className = 'mm-cbadge';
-        badge.innerHTML = `<span class="ring"></span><span class="core">${cms[0].author[0]}</span>`;
+        badge.innerHTML = '<span class="ring"></span><span class="core"></span>';
+        badge.querySelector('.core').textContent = String(cms[0].author || '?').slice(0, 1);
         badge.title = '查看评论';
         badge.addEventListener('click', e => { e.stopPropagation(); ML.panels.openThread(cms[0].id, el); });
         el.appendChild(badge);
@@ -122,6 +131,7 @@
     positionFloat(lay);
 
     ML.panels && ML.panels.refreshSideOutline && ML.panels.refreshSideOutline();
+    rendering = false;
   };
 
   function countChildrenDeep(node) { return node.children.length; }
@@ -132,8 +142,24 @@
   }
 
   // ================= inline AI 续写 =================
-  function suggestionPos(p1, i) {
-    return { x: p1.x + p1.w + 70, y: p1.y + p1.h + 12 + i * 54, w: 220, h: 42 };
+  // 建议不参与树布局，一律走浮层。
+  // 试过把它排进「子节点那一列」的空位，但布局是纵向紧排的，
+  // 「我的子树下面」恰好是下一个分支的地盘，怎么算都会撞上。
+  // 浮层不透明 + 高 z-index，压在谁上面都读得清。
+  const CARD_W = 236;
+
+  /** 卡片放在「这个节点整棵可见子树」的右边：
+   *  盖住自己的子节点最难受 —— 判断建议好不好，正需要看着已有的子节点。 */
+  function inlineAnchor(lay, nodeId) {
+    const p = lay.positions.get(nodeId);
+    if (!p) return null;
+    const f = ML.findNode(ML.app.doc.root, nodeId);
+    let right = p.x + p.w;
+    if (f) ML.walk(f.node, nd => {
+      const q = lay.positions.get(nd.id);
+      if (q) right = Math.max(right, q.x + q.w);
+    });
+    return { x: right + 28, y: p.y + p.h / 2, node: p };
   }
 
   function renderInline(lay) {
@@ -141,37 +167,68 @@
     if (!app.sel || editing) return;
     const found = ML.findNode(app.doc.root, app.sel);
     if (!found || found.depth === 0) return;
-    const p = lay.positions.get(app.sel);
-    if (!p) return;
+    const a = inlineAnchor(lay, app.sel);
+    if (!a) return;
 
-    if (app.inline && app.inline.shown && app.inline.nodeId === app.sel) {
-      // 展示建议节点
-      app.inline.suggestions.forEach((text, i) => {
-        const sp = suggestionPos(p, i);
-        const el = document.createElement('div');
-        el.className = 'mm-suggest';
-        el.style.left = sp.x + 'px'; el.style.top = sp.y + 'px';
-        el.style.width = sp.w + 'px'; el.style.height = sp.h + 'px';
-        el.innerHTML = `<span></span><span class="ret">↵</span>`;
-        el.firstChild.textContent = text;
-        el.title = '点击接受这一条';
-        el.addEventListener('click', e => { e.stopPropagation(); cv.acceptInline([text]); });
-        nodeLayer.appendChild(el);
-      });
-      const tip = document.createElement('div');
-      tip.style.cssText = `position:absolute;left:${p.x + p.w + 70}px;top:${p.y + p.h + 12 + app.inline.suggestions.length * 54}px;display:flex;align-items:center;gap:8px;animation:ml-fade .3s ease-out`;
-      tip.innerHTML = `<span style="font:400 11px/1 var(--sans);color:#6E6A60">Tab 全部接受 · Esc 忽略</span><span style="font:500 10.5px/1 var(--sans);color:#16806B;background:rgba(22,128,107,.1);padding:4px 7px;border-radius:5px">本地模型 · 0.4s</span>`;
-      nodeLayer.appendChild(tip);
-    } else {
-      // 展示「AI 续写」入口 ghost
+    const showing = app.inline && app.inline.shown && app.inline.nodeId === app.sel;
+
+    if (!showing) {
       const ghost = document.createElement('div');
       ghost.className = 'mm-ghost';
-      ghost.style.left = (p.x + p.w + 70) + 'px';
-      ghost.style.top = (p.y + p.h + 12) + 'px';
-      ghost.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>AI 续写 2 个子节点 <span class="kbd mono">Tab</span>`;
+      ghost.style.left = a.x + 'px';
+      ghost.style.top = (a.y - 16) + 'px';
+      ghost.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>AI 续写<span class="kbd mono">Tab</span>';
       ghost.addEventListener('click', e => { e.stopPropagation(); cv.showInline(); });
       nodeLayer.appendChild(ghost);
+      return;
     }
+
+    const loading = !!app.inline.loading;
+    const card = document.createElement('div');
+    card.className = 'mm-sgcard' + (loading ? ' loading' : '');
+    card.style.left = a.x + 'px';
+    card.style.width = CARD_W + 'px';
+    card.addEventListener('mousedown', e => e.stopPropagation());
+
+    const head = document.createElement('div');
+    head.className = 'sg-head';
+    head.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>'
+        + '<span class="sg-title"></span><span class="sg-model"></span>';
+    head.querySelector('.sg-title').textContent = loading ? '正在生成建议' : 'AI 建议';
+    head.querySelector('.sg-model').textContent = ML.ai.engine.label();
+    card.appendChild(head);
+
+    const list = document.createElement('div');
+    list.className = 'sg-list';
+    app.inline.suggestions.forEach((text, i) => {
+      const row = document.createElement('div');
+      row.className = 'sg-row';
+      row.style.animationDelay = (i * 0.05) + 's';
+      row.innerHTML = '<span class="sg-text"></span><span class="sg-add">+</span>';
+      row.querySelector('.sg-text').textContent = loading ? '' : text;
+      if (loading) row.querySelector('.sg-text').classList.add('sg-skel');
+      row.title = loading ? '' : '加到「' + found.node.text + '」下';
+      if (!loading) row.addEventListener('click', e => { e.stopPropagation(); cv.acceptInline([text]); });
+      list.appendChild(row);
+    });
+    card.appendChild(list);
+
+    if (!loading) {
+      const foot = document.createElement('div');
+      foot.className = 'sg-foot';
+      foot.innerHTML = '<button class="sg-all">全部接受</button>'
+        + '<span class="sg-keys"><span class="kbd mono">Tab</span>接受 <span class="kbd mono">Esc</span>忽略</span>';
+      foot.querySelector('.sg-all').addEventListener('click', e => { e.stopPropagation(); cv.acceptInline(); });
+      card.appendChild(foot);
+    }
+
+    nodeLayer.appendChild(card);
+    // 垂直居中对齐节点；贴到画布边缘时往回收
+    const h = card.offsetHeight || 120;
+    let top = a.y - h / 2;
+    const stageH = (lastLayout && lastLayout.height) || 0;
+    if (stageH) top = Math.max(6, Math.min(top, stageH - h - 6));
+    card.style.top = top + 'px';
   }
 
   cv.showInline = function () {
@@ -182,7 +239,7 @@
     if (app.inline && app.inline.loading && app.inline.nodeId === app.sel) return;
     // 真实模型要等 1-2s，先渲染占位气泡，别让画布看起来没反应
     const nodeId = app.sel;
-    app.inline = { nodeId, suggestions: ['正在生成…', '正在生成…'], shown: true, loading: true };
+    app.inline = { nodeId, suggestions: ['正在生成建议…', '正在生成建议…'], shown: true, loading: true };
     cv.render();
     ML.ai.suggestChildren(found.node, app.doc).then(sugg => {
       if (!app.inline || app.inline.nodeId !== nodeId) return;   // 用户已经切走了
@@ -408,16 +465,24 @@
     input.style.minWidth = '120px';
     target.replaceWith(input);
     input.focus(); input.select();
+    let finished = false;
     const done = save => {
+      if (finished) return;          // Esc 之后 blur 还会再来一次，别让它把临时文字存进去
+      finished = true;
       editing = null;
       if (save && input.value.trim()) found.node.text = input.value.trim();
       ML.commit('编辑节点文本', { skipHistory: !save });
     };
-    input.addEventListener('blur', () => done(true));
+    const onBlur = () => done(true);
+    input.addEventListener('blur', onBlur);
     input.addEventListener('keydown', e => {
       e.stopPropagation();
       if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
-      if (e.key === 'Escape') { input.removeEventListener('blur', done); done(false); }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        input.removeEventListener('blur', onBlur);
+        done(false);                 // 丢弃这次输入，节点文字保持原样
+      }
     });
   };
 
@@ -450,8 +515,10 @@
     const app = ML.app;
     const found = ML.findNode(app.doc.root, id || app.sel);
     if (!found || !found.parent) { ML.toast({ msg: '中心主题不能删除' }); return; }
+    const gone = new Set();
+    ML.walk(found.node, nd => { gone.add(nd.id); });   // 连同后代一起，别留下孤儿评论
     found.parent.children = found.parent.children.filter(c => c.id !== found.node.id);
-    app.doc.comments = app.doc.comments.filter(c => c.nodeId !== found.node.id);
+    app.doc.comments = app.doc.comments.filter(c => !gone.has(c.nodeId));
     ML.select(found.parent.id);
     ML.commit('删除节点「' + found.node.text + '」');
   };
@@ -484,14 +551,21 @@
       el.style.left = note.x + 'px'; el.style.top = note.y + 'px';
       el.style.background = st.bg;
       el.style.transform = `rotate(${(i % 2 ? 1 : -1) * (1 + (i % 3) * 0.5)}deg)`;
-      el.innerHTML = `
-        <div class="sticky-text" style="color:${st.fg}"></div>
-        <div class="sticky-meta">
-          <span class="sticky-ava" style="background:${note.author === 'Ada' ? '#D8563C' : '#3D4FB8'}">${note.author[0] || '我'}</span>
-          <span class="sticky-who" style="color:${st.fg}99">${note.author}${note.attachedTo ? ' · 挂在 ' + note.attachedTo : ' · 便签 · 只在本机'}</span>
-          <span class="sticky-del" style="color:${st.fg}">✕</span>
-        </div>`;
-      el.querySelector('.sticky-text').textContent = note.text;
+      // 便签内容可能来自导入文件，一律 textContent，不拼进 innerHTML
+      el.innerHTML = '<div class="sticky-text"></div><div class="sticky-meta">'
+        + '<span class="sticky-ava"></span><span class="sticky-who"></span>'
+        + '<span class="sticky-del">✕</span></div>';
+      const author = String(note.author || '我');
+      const txtEl = el.querySelector('.sticky-text');
+      txtEl.style.color = st.fg;
+      txtEl.textContent = note.text;
+      const ava = el.querySelector('.sticky-ava');
+      ava.style.background = author === 'Ada' ? '#D8563C' : '#3D4FB8';
+      ava.textContent = author.slice(0, 1) || '我';
+      const who = el.querySelector('.sticky-who');
+      who.style.color = st.fg + '99';
+      who.textContent = author + (note.attachedTo ? ' · 挂在 ' + note.attachedTo : ' · 便签');
+      el.querySelector('.sticky-del').style.color = st.fg;
       el.querySelector('.sticky-del').addEventListener('mousedown', e => e.stopPropagation());
       el.querySelector('.sticky-del').addEventListener('click', e => {
         e.stopPropagation();
@@ -536,7 +610,8 @@
 
   cv.addSticky = function (text, attachedTo) {
     const doc = ML.app.doc;
-    const center = clientToStage(wrap.clientWidth / 2, wrap.clientHeight / 2);
+    const r = wrap.getBoundingClientRect();
+    const center = clientToStage(r.left + r.width / 2, r.top + r.height / 2);
     doc.notes.push({
       id: ML.uid(), text: text || '新便签：双击编辑',
       styleIdx: doc.notes.length % ML.NOTE_STYLES.length,
@@ -552,6 +627,10 @@
     stage.style.transform = `translate(${app.pan.x}px,${app.pan.y}px) scale(${app.zoom})`;
     const chip = $('#zoomChip');
     if (chip) chip.textContent = Math.round(app.zoom * 100) + '%';
+    if (!rendering && lastLayout) {   // 渲染流程里最后统一画，别在这儿重复一遍
+      positionFloat(lastLayout);      // 缩放/平移后悬浮条不能停在旧坐标
+      renderMinimap(lastLayout);
+    }
   }
   cv.applyTransform = applyTransform;
 
@@ -630,7 +709,7 @@
     ML.walk(doc.root, (nd, d) => {
       const p = lay.positions.get(nd.id);
       if (!p) return;
-      const color = d === 0 ? '#1C1B18' : (ML.branchColor(doc, nd.id) || '#8A857A');
+      const color = d === 0 ? '#1C1B18' : (nodeColor(nd.id) || '#8A857A');
       const op = d === 0 ? 1 : .35;
       s += `<rect x="${(p.x * sc).toFixed(1)}" y="${(p.y * sc).toFixed(1)}" width="${Math.max(3, p.w * sc).toFixed(1)}" height="${Math.max(2.5, p.h * sc).toFixed(1)}" rx="2" fill="${color}" opacity="${op}"/>`;
     });
@@ -643,12 +722,41 @@
     const vw = (wrap.clientWidth / app.zoom) * sc, vh = (wrap.clientHeight / app.zoom) * sc;
     s += `<rect x="${vx.toFixed(1)}" y="${vy.toFixed(1)}" width="${vw.toFixed(1)}" height="${vh.toFixed(1)}" rx="4" fill="none" stroke="#1C1B18" stroke-width="1.2" stroke-dasharray="4 4" opacity=".5"/>`;
     minimapSvg.innerHTML = s;
+    minimapSvg.dataset.scale = String(sc);
+  }
+
+  /** 缩略图导航：点一下把视口中心移过去，按住可以拖着走 */
+  function bindMinimap() {
+    if (!minimapSvg) return;
+    const jump = ev => {
+      if (!lastLayout) return;
+      const sc = +minimapSvg.dataset.scale || 1;
+      const r = minimapSvg.getBoundingClientRect();
+      const app = ML.app;
+      const sx = (ev.clientX - r.left) / sc;      // 缩略图坐标 → 画布坐标
+      const sy = (ev.clientY - r.top) / sc;
+      app.pan.x = -(sx * app.zoom) + wrap.clientWidth / 2;
+      app.pan.y = -(sy * app.zoom) + wrap.clientHeight / 2;
+      applyTransform();
+      renderMinimap(lastLayout);
+    };
+    minimapSvg.style.cursor = 'crosshair';
+    minimapSvg.addEventListener('mousedown', e => {
+      e.preventDefault(); e.stopPropagation();
+      jump(e);
+      const move = ev => jump(ev);
+      const up = () => { document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up); };
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
   }
 
   // ================= 悬浮工具条 =================
   function positionFloat(lay) {
     const app = ML.app;
     if (!app.sel || editing) { nodeFloat.classList.add('hidden'); return; }
+    // 建议卡片开着的时候工具条只会碍事
+    if (app.inline && app.inline.shown && app.inline.nodeId === app.sel) { nodeFloat.classList.add('hidden'); return; }
     const p = lay.positions.get(app.sel);
     if (!p) { nodeFloat.classList.add('hidden'); return; }
     const r = wrap.getBoundingClientRect();

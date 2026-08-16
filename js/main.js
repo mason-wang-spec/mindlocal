@@ -17,21 +17,54 @@
     inline: null,      // AI 续写建议 {nodeId, suggestions, shown}
     chat: [],          // Copilot 对话
     live: false,
-    settings: ML.store.loadSettings(),
+    settings: { linkStyle: '手绘', librarySort: 'updated' },   // boot 里从 store 覆盖
     dirty: false,
   };
 
   // ================= 事件 / 提交 =================
+  // 防抖保存必须记住「当时改的是哪份文档」：
+  // 编辑 A 之后 600ms 内切到 B，定时器一到就会把 B 写一遍、还提前显示已保存，
+  // A 的改动就这么没了。所以这里锁定 doc 引用，切文档时先把待写的刷掉。
   let saveTimer = null;
+  let pendingDoc = null;
+
+  /** 丢弃某份文档的待写入（它被删了，再写回去就是「复活」） */
+  function dropPending(docId) {
+    if (pendingDoc && pendingDoc.id === docId) {
+      pendingDoc = null;
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+  }
+
+  function flushSave() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const doc = pendingDoc;
+    pendingDoc = null;
+    if (!doc) return Promise.resolve();
+    return ML.saveDoc(doc).then(() => {
+      if (!pendingDoc) { ML.app.dirty = false; updateSaveChip(); }
+    }).catch(() => {
+      ML.app.dirty = true;      // 写失败就保持「未保存」，别让保存状态说谎
+      updateSaveChip();
+    });
+  }
+  ML.flushSave = flushSave;
+
   ML.commit = function (label, opts) {
     opts = opts || {};
     const app = ML.app;
-    app.doc.updated = Date.now();
+    const doc = app.doc;
+    doc.updated = Date.now();
     if (!opts.skipHistory) ML.snapshotHistory(label);
     app.dirty = true;
     updateSaveChip();
+    // 切到了另一份文档：先把上一份落盘，别让它被这次的定时器顶掉
+    if (pendingDoc && pendingDoc !== doc) flushSave();
+    pendingDoc = doc;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => { ML.saveAll(); app.dirty = false; updateSaveChip(); }, 600);
+    saveTimer = setTimeout(flushSave, 600);
     if (!opts.skipRender) ML.render();
   };
 
@@ -41,18 +74,26 @@
     if (doc.history.length > 20) doc.history.length = 20;
   };
 
+  /** 落指定文档（不依赖「当前打开的是谁」） */
+  ML.saveDoc = function (doc) {
+    if (!doc) return Promise.resolve();
+    const app = ML.app;
+    const i = app.docs.findIndex(d => d.id === doc.id);
+    if (i >= 0) app.docs[i] = doc;
+    return ML.store.putDoc(doc)
+      .catch(e => { ML.toast({ msg: '保存失败：' + (e.message || e) }); throw e; });
+  };
+
+  /** 立刻保存当前文档；失败会 reject，调用方必须处理，别对用户谎报成功 */
   ML.saveAll = function () {
     const app = ML.app;
-    const i = app.docs.findIndex(d => d.id === app.doc.id);
-    if (i >= 0) app.docs[i] = app.doc;
-    ML.store.saveDocs(app.docs);
-    ML.store.setCurrentId(app.doc.id);
+    return ML.saveDoc(app.doc).then(() => ML.store.setCurrentId(app.doc.id));
   };
 
   function updateSaveChip() {
     const chip = $('#tbSaveChip');
     chip.classList.toggle('dirty', ML.app.dirty);
-    $('#tbSaveText').textContent = ML.app.dirty ? '本地 · 保存中…' : '本地 · 已保存 ' + ML.fmtTime(Date.now());
+    $('#tbSaveText').textContent = ML.app.dirty ? '保存中…' : '已保存 ' + ML.fmtTime(Date.now());
   }
 
   ML.select = function (id) {
@@ -70,10 +111,13 @@
     const doc = ML.newDoc(opts.name || root.text || '未命名', root, opts.folder || '未分类');
     if (opts.historyLabel) doc.history.unshift({ time: Date.now(), label: opts.historyLabel, snapshot: JSON.stringify(root) });
     ML.app.docs.push(doc);
-    ML.saveAll();
+    ML.store.putDoc(doc);
+    // 千万别在 openDoc 之前先把 app.doc 改掉：
+    // onDocSwitch 靠「新 id ≠ 当前 id」判断是否换了文档，提前赋值会让它认为没换，
+    // 撤销栈 / 听记会话 / 在途 AI 请求就都不会作废，A 的东西会漏进 B。
     ML.openDoc(doc.id);
     ML.setView('canvas');
-    ML.toast({ msg: opts.msg || '已新建「' + doc.name + '」，保存在本机' });
+    ML.toast({ msg: opts.msg || '已新建「' + doc.name + '」' });
     if (opts.editRoot) setTimeout(() => ML.canvas.editNode(doc.root.id), 60);
     return doc;
   };
@@ -83,15 +127,40 @@
   };
 
   // ================= 视图切换 =================
-  const VIEW_ORDER = ['canvas', 'outline', 'present', 'library', 'templates', 'mcp'];
+  // 两个层级：
+  //   PLACES —— 应用级的「地方」，对应左侧栏
+  //   DOC_VIEWS —— 当前这一张导图的三种看法，对应标题栏的分段控件
+  // 之前把两者平铺在同一条侧栏里，用户根本分不清自己是在切文档还是在切视图。
+  const PLACES = ['library', 'templates', 'mcp', 'sync'];
+  const DOC_VIEWS = ['canvas', 'outline', 'present'];
+
   ML.setView = function (v) {
     const app = ML.app;
     app.view = v;
     document.querySelectorAll('[data-view-panel]').forEach(el => {
       el.classList.toggle('hidden', el.dataset.viewPanel !== v);
     });
-    const i = VIEW_ORDER.indexOf(v);
-    $('#railThumb').style.top = (v === 'sync' ? railSyncTop() : 12 + i * 48) + 'px';
+
+    const inDoc = DOC_VIEWS.includes(v);
+    $('#tbBack').classList.toggle('hidden', !inDoc);
+    $('#tbDocViews').classList.toggle('hidden', !inDoc);
+    $('#tbDocSwitch').classList.toggle('hidden', !inDoc);
+    $('#tbDocStar').classList.toggle('hidden', !inDoc);
+
+    // 侧栏高亮：在文档里时不高亮任何「地方」
+    const i = PLACES.indexOf(v);
+    const thumb = $('#railThumb');
+    thumb.style.opacity = i < 0 ? '0' : '1';
+    if (i >= 0) thumb.style.top = (v === 'sync' ? railSyncTop() : 12 + i * 56) + 'px';
+    document.querySelectorAll('.rail-btn').forEach(b => b.classList.toggle('on', b.dataset.view === v));
+
+    // 文档视图分段控件
+    if (inDoc) {
+      const k = DOC_VIEWS.indexOf(v);
+      $('#dvInk').style.left = (3 + k * 54) + 'px';
+      document.querySelectorAll('.dv-btn').forEach(b => b.classList.toggle('active', b.dataset.docview === v));
+    }
+
     if (v === 'outline') ML.views.renderOutline();
     if (v === 'present') { ML.views.presentReset(); ML.views.renderPresent(); }
     if (v === 'library') ML.views.renderLibrary();
@@ -102,7 +171,7 @@
   };
   function railSyncTop() {
     const rail = document.querySelector('.rail');
-    return rail.clientHeight - 44 - 12;
+    return rail.clientHeight - 52 - 12;
   }
 
   ML.render = function () {
@@ -112,15 +181,45 @@
 
   function updateTitlebar() {
     const doc = ML.app.doc;
-    $('#tbDocName').textContent = doc.name + '.mind';
-    $('#tbDocPath').textContent = '~/Documents/Mind/' + (doc.folder || '') + '/';
+    $('#tbDocName').textContent = doc.name;
+    $('#tbDocFolder').textContent = doc.folder || '未分类';
+    $('#tbDocStar').classList.toggle('on', !!doc.starred);
   }
+  ML.updateTitlebar = updateTitlebar;
+
+  ML.renameCurrentDoc = async function () {
+    const d = ML.app.doc;
+    const name = prompt('重命名文档', d.name);
+    if (name == null) return;
+    const t = name.trim();
+    if (!t || t === d.name) return;
+    d.name = t;
+    d.updated = Date.now();
+    await ML.store.putDoc(d);
+    updateTitlebar();
+    ML.panels.refreshSideOutline();
+    ML.toast({ msg: '已重命名为「' + t + '」' });
+  };
+
+  // ---- 文档快速切换器（Ctrl+P）----
+  const switcher = {
+    open() {
+      palette.open();
+      $('#paletteInput').placeholder = '切换文档…';
+      palette.docsOnly = true;
+      palette.refresh('');
+    },
+  };
+  ML.switcher = switcher;
 
   // ================= 文档管理 =================
   ML.openDoc = function (id) {
     const app = ML.app;
     const doc = app.docs.find(d => d.id === id);
     if (!doc) return;
+    if (pendingDoc && !app.docs.some(d => d.id === pendingDoc.id)) dropPending(pendingDoc.id);
+    flushSave();                       // 切走之前先把上一份的改动落盘
+    ML.panels.onDocSwitch(doc.id);     // 撤销栈 / 进行中的 AI 请求都要跟着换文档
     app.doc = doc;
     app.sel = null;
     app.inline = null;
@@ -132,12 +231,21 @@
     if (!$('#sidePanel').classList.contains('hidden')) ML.panels.renderPanel();
   };
 
-  ML.deleteDoc = function (id) {
+  ML.deleteDoc = async function (id) {
     const app = ML.app;
+    const gone = app.docs.find(d => d.id === id);
+    // 顺序很关键：先把这份文档的待写入丢掉，再删。
+    // 否则删完之后切换文档触发 flushSave，又把它写回数据库 —— 内存里没了，库里却还在。
+    dropPending(id);
     app.docs = app.docs.filter(d => d.id !== id);
-    if (!app.docs.length) app.docs.push(ML.sampleDoc());
-    ML.store.saveDocs(app.docs);
+    await ML.store.deleteDoc(id);
+    if (!app.docs.length) {
+      const blank = ML.newDoc('未命名', ML.node('中心主题'), '未分类');
+      app.docs.push(blank);
+      await ML.store.putDoc(blank);
+    }
     if (app.doc.id === id) ML.openDoc(app.docs[0].id);
+    if (gone) ML.toast({ msg: '已删除「' + gone.name + '」', action: null });
   };
 
   ML.exportDoc = function () {
@@ -165,10 +273,13 @@
 
   // ================= 指令面板 (Ctrl+K) =================
   const palette = {
+    docsOnly: false,
     open() {
       $('#paletteOverlay').classList.remove('hidden');
       const input = $('#paletteInput');
       input.value = '';
+      input.placeholder = '搜索指令、文档或节点…';
+      palette.docsOnly = false;
       palette.refresh('');
       setTimeout(() => input.focus(), 30);
     },
@@ -199,8 +310,14 @@
         all.push({ group: '跳转', icon: '→', t: name, s: '切换视图', run: () => ML.setView(v) });
       });
       // 跳转：文档
-      app.docs.forEach(d => {
-        if (d.id !== app.doc.id) all.push({ group: '跳转', icon: '文', t: d.name + '.mind', s: '', rightMono: '~/Mind/' + (d.folder || ''), run: () => { ML.openDoc(d.id); ML.setView('canvas'); } });
+      app.docs.slice().sort((a, b) => b.updated - a.updated).forEach(d => {
+        if (d.id === app.doc.id) return;
+        all.push({
+          group: '文档', icon: d.starred ? '★' : '文', iconCls: d.starred ? 'gold' : '',
+          t: d.name, s: (d.folder || '未分类') + ' · ' + ML.countNodes(d.root) + ' 节点',
+          rightMono: ML.fmtAgo(d.updated),
+          run: () => { ML.openDoc(d.id); ML.setView('canvas'); },
+        });
       });
       // 搜索节点
       if (q) {
@@ -210,7 +327,8 @@
           }
         });
       }
-      const list = q ? all.filter(x => (x.t + (x.s || '') + x.group).toLowerCase().includes(q.toLowerCase()) || x.group === '节点') : all;
+      const pool = palette.docsOnly ? all.filter(x => x.group === '文档') : all;
+      const list = q ? pool.filter(x => (x.t + (x.s || '') + x.group).toLowerCase().includes(q.toLowerCase()) || x.group === '节点') : pool;
       palette.items = list;
       palette.hl = 0;
       palette.renderList();
@@ -229,7 +347,10 @@
         }
         const el = document.createElement('div');
         el.className = 'pl-item' + (i === palette.hl ? ' hl' : '');
-        el.innerHTML = `<span class="pl-icon ${item.iconCls || ''}">${item.icon}</span><div class="flex1"><div class="pl-t"></div>${item.s ? '<div class="pl-s"></div>' : ''}</div>${item.right ? `<span class="pl-right">${item.right}</span>` : ''}${item.rightMono ? `<span class="pl-right mono">${item.rightMono}</span>` : ''}`;
+        el.innerHTML = `<span class="pl-icon ${ML.esc(item.iconCls || '')}"></span><div class="flex1"><div class="pl-t"></div>${item.s ? '<div class="pl-s"></div>' : ''}</div>${item.right ? '<span class="pl-right"></span>' : ''}${item.rightMono ? '<span class="pl-right mono"></span>' : ''}`;
+        el.querySelector('.pl-icon').textContent = item.icon;
+        const rightEl = el.querySelector('.pl-right');
+        if (rightEl) rightEl.textContent = item.right || item.rightMono || '';
         el.querySelector('.pl-t').textContent = item.t;
         if (item.s) el.querySelector('.pl-s').textContent = item.s;
         el.addEventListener('click', () => { palette.close(); item.run(); });
@@ -313,7 +434,7 @@
         li.className = 'gen-li';
         li.style.paddingLeft = '18px';
         li.style.color = ML.COLOR_TEXT[color] || color;
-        li.innerHTML = `<span class="sq" style="background:${color}"></span><span></span><span class="cnt">${b.children.length} 项</span>`;
+        li.innerHTML = `<span class="sq" style="background:${ML.safeColor(color)}"></span><span></span><span class="cnt">${b.children.length | 0} 项</span>`;
         li.children[1].textContent = b.text;
         list.appendChild(li);
       });
@@ -348,7 +469,7 @@
       gen.close();
       const doc = ML.createDoc({
         root: gen.draft, folder: 'Q3',
-        historyLabel: '从一句话生成（' + (source || '本地规则') + '）',
+        historyLabel: '从一句话生成（' + (source || ML.ai.engine.label()) + '）',
         msg: '「' + gen.draft.text + '」已写入画布并保存到本机',
       });
       void doc;
@@ -401,6 +522,11 @@
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         palette.isOpen() ? palette.close() : palette.open();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        palette.isOpen() ? palette.close() : ML.switcher.open();
         return;
       }
       // Ctrl/Cmd+N 新建空白导图；加 Shift 走一句话生成
@@ -461,29 +587,42 @@
       if (e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey) { ML.canvas.addSticky(); return; }
       if (e.key.toLowerCase() === 'c' && !e.ctrlKey && !e.metaKey && app.sel) { ML.panels.newCommentOnSel(); return; }
       if ((e.ctrlKey || e.metaKey) && e.key === '0') { e.preventDefault(); ML.canvas.resetView(); return; }
-      if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); ML.saveAll(); app.dirty = false; updateSaveChip(); ML.toast({ msg: '已保存到本机' }); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+        e.preventDefault();
+        // 先别急着说「已保存」——写盘可能因为配额满、隐私模式等直接失败
+        ML.saveAll().then(() => {
+          app.dirty = false;
+          updateSaveChip();
+          ML.toast({ msg: '已保存' });
+        }).catch(err => {
+          app.dirty = true;
+          updateSaveChip();
+          ML.toast({ msg: '保存失败：' + (err && err.message ? err.message : err) + '，请导出备份' });
+        });
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'e') { e.preventDefault(); ML.exportDoc(); return; }
     });
   }
 
   // ================= 启动 =================
-  function boot() {
+  async function boot() {
     const app = ML.app;
-    app.docs = ML.store.loadDocs();
+    await ML.store.init();
+    app.settings = await ML.store.loadSettings();
+    app.docs = await ML.store.loadDocs();
     if (!app.docs.length) {
       app.docs = [ML.sampleDoc()];
-      // 附赠两个示例文档
       const meeting = ML.newDoc('7/22 团队周会', ML.TEMPLATES[1].make(), '会议');
-      meeting.name = '7/22 团队周会';
       meeting.root.text = '7/22 团队周会';
       meeting.updated = Date.now() - 86400e3;
       const cls = ML.newDoc('认知心理学 第 4 章', ML.TEMPLATES[2].make(), '课程笔记');
       cls.root.text = '认知心理学 第 4 章';
       cls.updated = Date.now() - 3 * 86400e3;
       app.docs.push(meeting, cls);
-      ML.store.saveDocs(app.docs);
+      await ML.store.putDocs(app.docs);
     }
-    const curId = ML.store.getCurrentId();
+    const curId = await ML.store.getCurrentId();
     app.doc = app.docs.find(d => d.id === curId) || app.docs[0];
 
     ML.canvas.init();
@@ -535,6 +674,20 @@
       el.textContent = '语气 ' + el.dataset.v;
       gen.schedule(200);
     });
+    $('#brandHome').addEventListener('click', () => ML.setView('library'));
+    $('#tbBack').addEventListener('click', () => ML.setView('library'));
+    document.querySelectorAll('.dv-btn').forEach(b => {
+      b.addEventListener('click', () => ML.setView(b.dataset.docview));
+    });
+    $('#tbDocSwitch').addEventListener('click', () => ML.switcher.open());
+    $('#tbDocSwitch').addEventListener('dblclick', () => ML.renameCurrentDoc());
+    $('#tbDocStar').addEventListener('click', async () => {
+      const d = ML.app.doc;
+      d.starred = !d.starred;
+      await ML.store.putDoc(d);
+      updateTitlebar();
+      ML.toast({ msg: d.starred ? '已收藏「' + d.name + '」' : '已取消收藏' });
+    });
     $('#scriptClose').addEventListener('click', () => $('#scriptOverlay').classList.add('hidden'));
     $('#scriptOverlay').addEventListener('mousedown', e => { if (e.target.id === 'scriptOverlay') $('#scriptOverlay').classList.add('hidden'); });
     $('#scriptCopy').addEventListener('click', () => {
@@ -564,8 +717,10 @@
 
     bindKeys();
 
+    // 默认落在文件库：先让用户看到自己有哪些图，再决定打开哪张。
+    // 一进来就甩一张画布，用户不知道自己在哪、也不知道还有别的文档。
     const urlView = new URLSearchParams(location.search).get('view');
-    ML.setView(VIEW_ORDER.includes(urlView) || urlView === 'sync' ? urlView : 'canvas');
+    ML.setView(PLACES.concat(DOC_VIEWS).includes(urlView) ? urlView : 'library');
     ML.canvas.resetView();
     ML.panels.refreshSideOutline();
     updateSaveChip();
@@ -573,6 +728,12 @@
     // 默认打开协作面板（与设计稿一致）
     ML.panels.togglePanel(true);
 
+    if (ML.store.degraded) {
+      ML.toast({ msg: '存储降级：' + ML.store.degraded, ava: '!', avaColor: '#D8563C' });
+    }
+    if (ML.store.migrated) {
+      ML.toast({ msg: `已从旧版存储迁移 ${ML.store.migrated} 个文档`, ava: 'M', avaColor: '#16806B' });
+    }
     ML.bootMs = Math.round(performance.now() - t0);
     ML.refreshAiStatus();
     // 探测服务端是否接了模型 —— 不阻塞启动，探完再刷新状态标识
@@ -582,9 +743,12 @@
         ? { msg: '已接入 ' + e.provider + ' ' + e.model + ' · 密钥只在后端', ava: 'AI', avaColor: '#3D4FB8' }
         : { msg: 'AI 未连接：' + (e.lastError || '未知原因'), ava: '!', avaColor: '#D8563C' });
     });
-    setTimeout(() => ML.toast({ msg: '欢迎使用 MindLocal — 全部数据只存在本机', ava: 'M', avaColor: '#16806B' }), 600);
+    setTimeout(() => ML.toast({ msg: '欢迎使用 MindLocal — 文档存在这台浏览器里', ava: 'M', avaColor: '#16806B' }), 600);
 
     window.addEventListener('resize', () => { if (ML.app.view === 'canvas') ML.render(); });
+    // 关标签页/刷新前把没落盘的改动同步写掉
+    window.addEventListener('beforeunload', () => { if (pendingDoc) { flushSave(); } });
+    document.addEventListener('visibilitychange', () => { if (document.hidden && pendingDoc) flushSave(); });
   }
 
   document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', boot) : boot();

@@ -267,23 +267,306 @@
     ], { maxTokens: 1800, think: false });
   };
 
-  // ---- 实时听记：把一段转写抽成导图节点 ----
-  ai.liveExtract = async function (transcriptText, doc) {
-    const branches = doc.root.children.map(b => b.text);
+  // ---- 实时听记：把一段转写变成对导图的操作 ----
+  // 关键：不能只有「加节点」一个工具，否则「删掉X」也会变成一个叫「删掉X」的节点。
+  const LIVE_SYS = [
+    '你是思维导图的语音操作员。听到的每段话，翻译成对导图的操作。只输出 JSON：',
+    '{"actions":[{"op":"...", ...}]}',
+    '',
+    '可用的 op 只有这五个：',
+    '',
+    '1) add —— 在某节点下新增子节点',
+    '   {"op":"add","parent":"已有节点原文","items":["节点1","节点2"]}',
+    '   · items 里只写事物本身，**必须剥掉指令动词**（增加/加一个/添加/补一条/新建/写上…）',
+    '   · 用户说要加 N 个时，就实打实生成 N 条互不重复、贴合 parent 主题的具体内容',
+    '',
+    '2) delete —— 删除某个节点（连同其子树）',
+    '   {"op":"delete","target":"要删掉的节点原文"}',
+    '   · 用户说「删掉X」「去掉X」「X不要了」「把X移除」时用这个，而不是新建节点',
+    '',
+    '3) rename —— 改写某节点的文字',
+    '   {"op":"rename","target":"旧文字","text":"新文字"}',
+    '   · 用户说「把X改成Y」「X应该叫Y」时用',
+    '',
+    '4) move —— 把某节点挪到另一个节点下',
+    '   {"op":"move","target":"要挪的节点","parent":"新的父节点"}',
+    '   · 用户说「把X挪到Y下面」「X应该归到Y」时用',
+    '',
+    '5) note —— 不是指令，是讨论内容，提炼成要点记下来',
+    '   {"op":"note","parent":"语义最贴近的已有节点","text":"要点","todo":false}',
+    '   · 陈述观点、结论、决定、待办时用；是待办则 todo=true',
+    '',
+    '6) reorder —— 调整某节点在兄弟里的顺序（move 只换父级，换不了顺序）',
+    '   {"op":"reorder","target":"要挪的节点","to":"first|last|before|after","anchor":"参照节点"}',
+    '   · 「把X放最前面」→ to:"first"；「X放到最后」→ to:"last"',
+    '   · 「把X放到Y前面/后面」→ to:"before"/"after"，anchor:"Y"',
+    '',
+    '7) fold —— 折叠或展开某个分支',
+    '   {"op":"fold","target":"节点","collapsed":true}',
+    '   · 「把X收起来/折叠」→ collapsed:true；「把X展开/打开」→ collapsed:false',
+    '',
+    '8) focus —— 选中并把画布定位到某个节点',
+    '   {"op":"focus","target":"节点"}',
+    '   · 「跳到X」「定位到X」「看一下X」「选中X」',
+    '',
+    '9) color —— 给某个一级分支换配色',
+    '   {"op":"color","target":"节点","color":"红|蓝|绿|黄|紫"}',
+    '   · 「把X标成红色」「X用蓝色」；没指定颜色就写 "next"（换下一个）',
+    '',
+    '10) ai —— 让 Copilot 对整张图做分析，结果出现在右侧面板',
+    '   {"op":"ai","task":"summarize|missing|conclusions|script"}',
+    '   · 「总结一下这张图」→ summarize',
+    '   · 「看看还缺什么」「有没有漏的分支」→ missing',
+    '   · 「提炼几条结论」→ conclusions',
+    '   · 「写个讲稿」→ script',
+    '',
+    '11) doc —— 文档级操作（文件管理）',
+    '   {"op":"doc","act":"new|open|rename|star|export|library","name":"文档名或新名字"}',
+    '   · 「新开一张图讲XX」→ act:"new"，name 填 XX',
+    '   · 「打开上周的周会那张」→ act:"open"，name 填「周会」',
+    '   · 「把这张图改名叫XX」→ act:"rename"，name 填 XX（改的是文档名，不是节点）',
+    '   · 「收藏这张图」→ act:"star"',
+    '   · 「导出这张图」→ act:"export"',
+    '   · 「回到文件库」「看看我有哪些图」→ act:"library"',
+    '',
+    '12) sticky —— 贴一张便签到画布上（想法还没成型、不适合当节点时用）',
+    '   {"op":"sticky","text":"便签内容","attachedTo":"相关节点（可空）"}',
+    '   · 「贴个便签：记得问下法务」「先记一笔，XX 待确认」',
+    '',
+    '13) split —— 把一个节点拆成几个并列的节点',
+    '   {"op":"split","target":"要拆的节点","items":["拆出来的节点1","拆出来的节点2"]}',
+    '   · 「把X拆成两个」「X其实是两件事」→ 原节点删掉，拆出来的顶上去，',
+    '     原来的子节点会挂到第一个拆出来的节点下',
+    '   · items 要真正切分原意，不能只是把原文重复一遍',
+    '',
+    '14) merge —— 把几个并列节点合成一个',
+    '   {"op":"merge","targets":["节点A","节点B"],"text":"合并后的名字"}',
+    '   · 「把A和B合成一个」「这两个说的是一回事」→ 它们的子节点都归到合并后的节点下',
+    '   · targets 至少两个，且必须是同一个父节点下的兄弟',
+    '',
+    '15) undo —— 撤销你刚才做的那一步',
+    '   {"op":"undo"}',
+    '   · 用户在**否定你刚才的操作**时用：「不对」「不是这个意思」「撤销」',
+    '     「刚才那步不算」「你搞错了」「重来」',
+    '   · 只撤销，不要在同一轮里又猜着做新的操作；等用户把话说清楚',
+    '   · **只有「最近几步操作」里确实有东西、且用户在否定那件已发生的事时才用 undo**',
+    '   · 同一句话里说了又立刻收回（「删掉X，等一下还是别删了」「加个Y…算了不加了」），',
+    '     那个操作压根没发生过，直接返回 {"actions":[]}，绝不能 undo —— ',
+    '     否则会把用户之前真心想要的那一步给退掉',
+    '',
+    '硬性规则：',
+    '- target / parent 必须**逐字**抄导图里已有的节点文字。',
+    '  用户点名的东西在导图里找不到时，绝对不要把它当成 target/parent，',
+    '  也不要凭空造一个 —— 直接返回 {"actions":[]}。',
+    '- 单数指代「这个」「它」「这条」→ 指「当前选中」的那个节点。',
+    '- 复数指代「这两个」「这几个」「这些」→ 指「刚刚那一步操作涉及的那几个节点」，',
+    '  下面会把最近几步操作原样列给你，从里面取，一个都不要漏、也不要多。',
+    '- 「再…」「继续…」「还要几个」→ 对象是最近一步操作涉及的节点。',
+    '- 指代找不到明确对象时，返回 {"actions":[]}，不要瞎猜。',
+    '- 指代词绝不能原样写进 target/parent —— 必须换成它真正指向的节点文字。',
+    '- **疑问句一律不改导图**。在问问题、在征求意见、在讨论结构对不对，都不是指令：',
+    '  「X 和 Y 是同一层级吗」「这个应该放哪」「要不要加 X」「X 是不是多余了」',
+    '  「这样分对吗」「你觉得呢」 → 一律 {"actions":[]}。',
+    '  尤其不要把问句里的名词当成要新建的节点 —— 那会凭空多出一堆垃圾节点。',
+    '  只有说话人把话说成决定（「加 X」「删 X」「把 X 挪到 Y」）才动手。',
+    '- **只执行说话人此刻自己下的决定**。下面这些一律不执行破坏性操作（delete/move/rename），',
+    '  最多用 note 记一笔：',
+    '  · 转述别人：「老王说要把X删掉」「他们觉得X没用」',
+    '  · 假设/征询：「要不要把X删了」「X是不是可以去掉」「如果把X拿掉呢」',
+    '  · 保留态度：「…我觉得再想想」「先不动」「回头再说」',
+    '  说话人自己拍板（「删掉X」「X不要了」「去掉X」）才执行。',
+    '- 「把X换掉/换一个」= 删掉 X 再补一个更合适的，要输出 delete + add 两条动作。',
+    '- 中文里「X 上面加个 Y」「X 那儿加个 Y」和「X 下面加个 Y」是同一个意思：',
+    '  都是**把 Y 挂到 X 这个节点底下**（op=add，parent=X），不是位置调整。',
+    '  只有出现「放到最前/最后」「挪到 Z 前面/后面」这类明确的顺序词才用 reorder。',
+    '- 新增的节点必须是**具体内容**，绝不能写「更合适的方案」「新节点」「待补充」「其他」',
+    '  这类占位词 —— 结合父节点主题给出真正能用的名字。',
+    '- 每条节点文字不超过 16 字，不加标点结尾，不加编号',
+    '- 用户说「再…」「继续…」时，对象是上一次刚操作过的节点',
+    '- 寒暄、口头禅、没说完的半句 → {"actions":[]}',
+    '',
+    '示例：',
+    '「调研分析上面增加1个巴西市场调研」',
+    '→ {"actions":[{"op":"add","parent":"调研分析","items":["巴西市场调研"]}]}',
+    '   （是「巴西市场调研」，不是「增加巴西市场调研」）',
+    '「再增加3个新节点」（上一次操作的是「巴西市场调研」）',
+    '→ {"actions":[{"op":"add","parent":"巴西市场调研","items":["当地支付习惯","本地竞品格局","监管与合规要求"]}]}',
+    '「删掉竞品分析吧，我觉得这个没有必要」',
+    '→ {"actions":[{"op":"delete","target":"竞品分析"}]}',
+    '「把用户使用习惯改成用户行为洞察」',
+    '→ {"actions":[{"op":"rename","target":"用户使用习惯","text":"用户行为洞察"}]}',
+    '「市场规模与趋势挪到调研分析下面」',
+    '→ {"actions":[{"op":"move","target":"市场规模与趋势","parent":"调研分析"}]}',
+    '「那我们先别做多人实时，先把本地打开速度做到0.2秒」',
+    '→ {"actions":[{"op":"note","parent":"方案假设","text":"本地打开速度做到 0.2 秒","todo":false}]}',
+    '「记一个待办，这周把一万两千节点的帧率量出来」',
+    '→ {"actions":[{"op":"note","parent":"里程碑","text":"量 12k 节点帧率","todo":true}]}',
+    '「这两个不太行，换一个吧」（最近一步：在「产品功能」下新增了「智能搜索与推荐」「数据安全合规方案」）',
+    '→ {"actions":[',
+    '     {"op":"delete","target":"智能搜索与推荐"},',
+    '     {"op":"delete","target":"数据安全合规方案"},',
+    '     {"op":"add","parent":"产品功能","items":["个性化内容分发"]}]}',
+    '「把用户使用习惯换掉」（它在「调研分析」下）',
+    '→ {"actions":[',
+    '     {"op":"delete","target":"用户使用习惯"},',
+    '     {"op":"add","parent":"调研分析","items":["用户行为路径分析"]}]}',
+    '   （「换掉」= 删 + 补，只删不补是错的；补的名字要具体）',
+    '「这个下一步的计划应该和思维导图如何使用是同一层级？」',
+    '→ {"actions":[]}',
+    '   （这是在问结构该怎么排，不是让你建节点。绝不能建出「下一步的计划」',
+    '     「思维导图如何使用」这种把问句拆碎了的节点）',
+    '「要不要给里程碑加个 M4」',
+    '→ {"actions":[]}',
+    '   （征求意见，等对方拍板）',
+    '「老王刚才说要把市场规模与趋势删掉，我觉得再想想」',
+    '→ {"actions":[{"op":"note","parent":"市场规模与趋势","text":"老王提议删除 待定","todo":false}]}',
+    '   （转述 + 保留态度，不执行删除）',
+    '「不对，我不是这个意思」（最近一步：删除了「竞品分析」）',
+    '→ {"actions":[{"op":"undo"}]}',
+    '「删掉竞品分析，等一下，还是别删了」（这句话里的删除还没执行）',
+    '→ {"actions":[]}',
+    '   （不是 undo —— 那件事还没发生）',
+    '「把这个删掉」（当前选中「用户使用习惯」）',
+    '→ {"actions":[{"op":"delete","target":"用户使用习惯"}]}',
+    '   （target 是选中节点的原文，不是「这个」）',
+    '「这个下面加两个子项」（当前选中「市场规模与趋势」）',
+    '→ {"actions":[{"op":"add","parent":"市场规模与趋势","items":["细分市场容量","增速与拐点"]}]}',
+    '「把供应链管理删掉」（导图里根本没有「供应链管理」这个节点）',
+    '→ {"actions":[]}',
+    '   （找不到就返回空，不要删成别的节点）',
+    '「把 M3 可选云同步放到最前面」',
+    '→ {"actions":[{"op":"reorder","target":"M3 可选云同步","to":"first"}]}',
+    '「里程碑先收起来」',
+    '→ {"actions":[{"op":"fold","target":"里程碑","collapsed":true}]}',
+    '「跳到竞品分析看一下」',
+    '→ {"actions":[{"op":"focus","target":"竞品分析"}]}',
+    '「把调研分析标成蓝色」',
+    '→ {"actions":[{"op":"color","target":"调研分析","color":"蓝"}]}',
+    '「把用户使用习惯拆成两个」（它在「调研分析」下）',
+    '→ {"actions":[{"op":"split","target":"用户使用习惯","items":["使用频次与场景","操作路径偏好"]}]}',
+    '「竞品功能对比和对手定价说的是一回事，合并一下」',
+    '→ {"actions":[{"op":"merge","targets":["竞品功能对比","对手定价"],"text":"竞品功能与定价"}]}',
+    '「新开一张图讲欧洲市场」',
+    '→ {"actions":[{"op":"doc","act":"new","name":"欧洲市场"}]}',
+    '「打开上周那个团队周会」',
+    '→ {"actions":[{"op":"doc","act":"open","name":"团队周会"}]}',
+    '「把这张图改名叫 Q4 规划」',
+    '→ {"actions":[{"op":"doc","act":"rename","name":"Q4 规划"}]}',
+    '   （改的是整张图的名字，不是某个节点 —— 别用 rename op）',
+    '「贴个便签，记得问下法务」',
+    '→ {"actions":[{"op":"sticky","text":"记得问下法务"}]}',
+    '「总结一下这张图吧」',
+    '→ {"actions":[{"op":"ai","task":"summarize"}]}',
+    '「看看还缺什么分支」',
+    '→ {"actions":[{"op":"ai","task":"missing"}]}',
+    '「嗯那个我们看一下啊」',
+    '→ {"actions":[]}',
+  ].join('\n');
+
+  // 模型偶尔还是会把动词带进节点文字，这里兜一道；剥完没实义就还原
+  const CMD_VERB = /^(请|帮我|帮忙|给我)?(再)?(增加|添加|新增|加上|加一个|加个|加一条|加|补充|补一条|补一个|补|新建|写上|记上|记一个|记|放一个|放|来一个)\s*[0-9一二三四五六七八九十]*\s*(个|条|下|新节点|节点)?\s*/;
+  // 模型偶尔会偷懒给占位名，这种节点写进画布毫无价值，直接丢掉
+  const PLACEHOLDER = /^(更合适的?(方案|内容|节点)?|新节点|新的?节点|待补充|待定|其他|某某|xxx|TBD|占位)$/i;
+  function stripCommandVerb(t) {
+    const s = String(t || '').replace(CMD_VERB, '').trim();
+    return s.length >= 2 ? s : t;
+  }
+
+  /**
+   * @param {string} transcriptText 刚听到的一段话
+   * @param {object} doc 当前文档
+   * @param {object} ctx {selected, history, recent}
+   * @returns {Promise<Array>} 归一化后的操作列表
+   */
+  ai.liveExtract = async function (transcriptText, doc, ctx) {
+    ctx = ctx || {};
+    // 给全量大纲而不只是一级分支，否则用户点名子节点时模型无从对应
     const j = await engine.json([
-      {
-        role: 'system', content: SYS +
-          ' 输出格式：{"nodes":[{"branch":"应挂到的一级分支名","text":"要点","todo":true}]}' +
-          ' 只提取真正有信息量的结论、决定和待办；没有就返回空数组。',
-      },
+      { role: 'system', content: LIVE_SYS },
       {
         role: 'user', content:
-          `这张导图现有的一级分支：${branches.length ? branches.join('、') : '（暂无）'}\n` +
-          `下面是刚刚听到的会议转写片段，请提取 0-2 条要点。branch 优先复用已有分支名，实在没有再新建：\n\n${transcriptText}`,
+          `当前导图（target / parent 只能从这些文字里逐字挑）：\n${outline(doc.root, 100)}\n` +
+          `\n当前选中的节点：${ctx.selected ? '「' + ctx.selected + '」' : '（没有选中任何节点）'}\n` +
+          `\n最近几步操作（复数指代「这两个/这几个」就从这里取）：\n${ctx.history || '（还没有操作过）'}\n` +
+          (ctx.recent ? `\n前面刚说过的话（仅供理解上下文，不要重复处理）：\n${ctx.recent}\n` : '') +
+          `\n刚听到的一段话：\n${transcriptText}`,
       },
-    ], { maxTokens: 600, think: false });
-    return (j.nodes || []).slice(0, 2)
-      .map(x => ({ branch: clean(x && x.branch, 20) || '其他', text: clean(x && x.text, 30), todo: !!(x && x.todo) }))
-      .filter(x => x.text);
+    ], { maxTokens: 900, think: false, temperature: 0.2 });
+
+    const raw = j.actions || [];
+    const MAX_ACTIONS = 8;
+    if (raw.length > MAX_ACTIONS) {
+      // 之前直接 slice 掉，用户说的后半句被悄悄吞掉且毫无提示
+      ML.toast && ML.toast({ msg: `这段话包含 ${raw.length} 个操作，只执行前 ${MAX_ACTIONS} 个，请分句再说一次` });
+    }
+    return raw.slice(0, MAX_ACTIONS).map(a => {
+      const op = String(a && a.op || '').toLowerCase();
+      if (op === 'add') {
+        const items = (Array.isArray(a.items) ? a.items : [a.text])
+          .map(t => stripCommandVerb(clean(t, 30)))
+          .filter(t => t && t.length >= 2 && !PLACEHOLDER.test(t)).slice(0, 12);
+        return items.length ? { op: 'add', parent: clean(a.parent, 30), items } : null;
+      }
+      if (op === 'delete') {
+        const target = clean(a.target || a.text, 30);
+        return target ? { op: 'delete', target } : null;
+      }
+      if (op === 'rename') {
+        const target = clean(a.target, 30), text = stripCommandVerb(clean(a.text, 30));
+        return target && text ? { op: 'rename', target, text } : null;
+      }
+      if (op === 'move') {
+        const target = clean(a.target, 30), parent = clean(a.parent, 30);
+        return target && parent ? { op: 'move', target, parent } : null;
+      }
+      if (op === 'undo') return { op: 'undo' };
+      if (op === 'reorder') {
+        const target = clean(a.target, 30);
+        const to = ['first', 'last', 'before', 'after'].includes(a.to) ? a.to : 'first';
+        return target ? { op: 'reorder', target, to, anchor: clean(a.anchor, 30) } : null;
+      }
+      if (op === 'fold') {
+        const target = clean(a.target, 30);
+        return target ? { op: 'fold', target, collapsed: a.collapsed !== false } : null;
+      }
+      if (op === 'focus') {
+        const target = clean(a.target, 30);
+        return target ? { op: 'focus', target } : null;
+      }
+      if (op === 'color') {
+        const target = clean(a.target, 30);
+        return target ? { op: 'color', target, color: clean(a.color, 10) || 'next' } : null;
+      }
+      if (op === 'split') {
+        const target = clean(a.target, 30);
+        const items = (Array.isArray(a.items) ? a.items : [])
+          .map(t => stripCommandVerb(clean(t, 30)))
+          .filter(t => t && t.length >= 2 && !PLACEHOLDER.test(t)).slice(0, 6);
+        return target && items.length >= 2 ? { op: 'split', target, items } : null;
+      }
+      if (op === 'merge') {
+        const targets = (Array.isArray(a.targets) ? a.targets : [])
+          .map(t => clean(t, 30)).filter(Boolean).slice(0, 6);
+        return targets.length >= 2 ? { op: 'merge', targets, text: clean(a.text, 30) } : null;
+      }
+      if (op === 'doc') {
+        const act = String(a.act || '').toLowerCase();
+        return ['new', 'open', 'rename', 'star', 'export', 'library'].includes(act)
+          ? { op: 'doc', act, name: clean(a.name, 40) } : null;
+      }
+      if (op === 'sticky') {
+        const text = clean(a.text, 80);
+        return text ? { op: 'sticky', text, attachedTo: clean(a.attachedTo, 30) } : null;
+      }
+      if (op === 'ai') {
+        const task = String(a.task || '').toLowerCase();
+        return ['summarize', 'missing', 'conclusions', 'script'].includes(task) ? { op: 'ai', task } : null;
+      }
+      if (op === 'note') {
+        const text = stripCommandVerb(clean(a.text, 30));
+        return text ? { op: 'note', parent: clean(a.parent, 30), text, todo: !!a.todo } : null;
+      }
+      return null;
+    }).filter(Boolean);
   };
 })();

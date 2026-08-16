@@ -100,6 +100,9 @@ async function handleChat(req, res) {
   try { body = JSON.parse((await readBody(req)).toString('utf8')); }
   catch (e) { return sendJson(res, 400, { ok: false, error: '请求体不合法' }); }
 
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return sendJson(res, 400, { ok: false, error: '请求体必须是一个 JSON 对象' });
+  }
   const msgs = Array.isArray(body.messages) ? body.messages : null;
   if (!msgs || !msgs.length) return sendJson(res, 400, { ok: false, error: 'messages 不能为空' });
 
@@ -182,8 +185,71 @@ async function handleTranscribe(req, res) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
-  const urlPath = decodeURIComponent(req.url.split('?')[0]);
+/** 解码路径；`/%`、`/%zz` 这类非法转义会让 decodeURIComponent 抛 URIError */
+function safePath(raw) {
+  const p = String(raw || '/').split('?')[0].split('#')[0];
+  let out;
+  try { out = decodeURIComponent(p); } catch (e) { return null; }
+  if (out.indexOf('\0') >= 0) return null;      // %00 截断，直接拒
+  return out;
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(e => {
+    console.error('[MindLocal] 请求处理异常：', e && e.message);
+    if (!res.headersSent) { res.writeHead(500); res.end('Internal Error'); } else { try { res.end(); } catch (e2) { /* 已断开 */ } }
+  });
+});
+
+/** Host 白名单：挡 DNS rebinding。
+ *  攻击者把自己的域名解析到 127.0.0.1，页面就能以「同源」身份打这个代理。
+ *  只认 localhost / 127.0.0.1 / ::1，别的 Host 一律拒。 */
+function hostAllowed(req) {
+  const h = String(req.headers.host || '').toLowerCase();
+  const name = h.startsWith('[') ? h.slice(0, h.indexOf(']') + 1) : h.split(':')[0];
+  return name === 'localhost' || name === '127.0.0.1' || name === '[::1]' || name === '::1';
+}
+
+/** Origin 白名单：挡 CSRF。
+ *  浏览器跨站 POST 一定带 Origin；curl 之类不带，放行。 */
+function originAllowed(req) {
+  const o = req.headers.origin;
+  if (!o) return true;
+  try {
+    const u = new URL(o);
+    return (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1')
+      && u.port === String(PORT);
+  } catch (e) { return false; }
+}
+
+// 粗粒度限流：AI / ASR 都是要花钱的，别让一个跑飞的脚本把额度刷光
+const RATE = { windowMs: 60000, max: +(process.env.API_RATE_LIMIT || 60), hits: [] };
+function rateOk() {
+  const now = Date.now();
+  while (RATE.hits.length && now - RATE.hits[0] > RATE.windowMs) RATE.hits.shift();
+  if (RATE.hits.length >= RATE.max) return false;
+  RATE.hits.push(now);
+  return true;
+}
+
+async function handle(req, res) {
+  const urlPath = safePath(req.url);
+  if (urlPath === null) { res.writeHead(400); return res.end('Bad Request'); }
+
+  if (!hostAllowed(req)) { res.writeHead(403); return res.end('Forbidden host'); }
+
+  if (urlPath.startsWith('/api/')) {
+    if (!originAllowed(req)) return sendJson(res, 403, { ok: false, error: '跨站请求被拒绝' });
+    if (req.method === 'POST') {
+      const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      const want = urlPath === '/api/asr/transcribe'
+        ? ['audio/wav', 'audio/webm', 'audio/mp4', 'application/octet-stream']
+        : ['application/json'];
+      // 简单请求（text/plain、form-urlencoded、multipart）是 CSRF 的常用载体，一并挡掉
+      if (!want.includes(ct)) return sendJson(res, 415, { ok: false, error: '不支持的 Content-Type：' + (ct || '(空)') });
+      if (!rateOk()) return sendJson(res, 429, { ok: false, error: '请求过于频繁，请稍后再试' });
+    }
+  }
 
   if (urlPath === '/api/ai/status') {
     return sendJson(res, 200, {
@@ -202,16 +268,51 @@ const server = http.createServer(async (req, res) => {
   if (urlPath.startsWith('/api/')) return sendJson(res, 404, { ok: false, error: '未知接口' });
 
   // ---- 静态文件 ----
+  // 这里刻意用白名单而不是黑名单。之前拦 `.env` / `.git` 的正则是大小写敏感的，
+  // 而 macOS / Windows 的文件系统不敏感 —— `/.ENV.LOCAL` 就能绕过 403 把密钥读走。
+  // 只放行已知扩展名、且路径里不含以 . 开头的段，比列黑名单可靠得多。
   const file = path.normalize(path.join(ROOT, urlPath === '/' ? 'index.html' : urlPath));
   const rel = path.relative(ROOT, file);
   if (rel.startsWith('..') || path.isAbsolute(rel)) { res.writeHead(403); return res.end('Forbidden'); }
-  if (/^\.env|^\.git(\/|$)/.test(rel)) { res.writeHead(403); return res.end('Forbidden'); }
+
+  const segs = rel.split(path.sep);
+  if (segs.some(seg => seg.startsWith('.'))) { res.writeHead(403); return res.end('Forbidden'); }
+
+  const ext = path.extname(file).toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(MIME, ext)) { res.writeHead(403); return res.end('Forbidden'); }
+
+  // 只有前端资源该对外发：根目录仅 index.html，其余必须在 js/ 或 css/ 下。
+  // 否则 serve.js、package.json 这些服务端文件也会被原样发出去。
+  const PUBLIC_DIRS = ['js', 'css', 'assets'];
+  const okPath = (segs.length === 1 && rel === 'index.html') || PUBLIC_DIRS.includes(segs[0]);
+  if (!okPath) { res.writeHead(403); return res.end('Forbidden'); }
+
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404); res.end('Not Found'); return; }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream' });
+    res.writeHead(200, { 'Content-Type': MIME[ext], 'X-Content-Type-Options': 'nosniff' });
     res.end(data);
   });
+}
+
+// 单个畸形请求不该把整个进程带走
+server.on('clientError', (err, socket) => {
+  if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
 });
+
+// 启动失败必须以非 0 退出。之前 uncaughtException 把 EADDRINUSE、非法端口
+// 这类致命错误也一并吞了，进程静悄悄退成 0，脚本和 supervisor 都以为启动成功。
+const FATAL = new Set(['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL', 'ERR_SOCKET_BAD_PORT']);
+function fatal(e) {
+  console.error('[MindLocal] 启动失败：' + (e && (e.code || e.message)));
+  if (e && e.code === 'EADDRINUSE') console.error(`  端口 ${PORT} 已被占用，换一个：node serve.js 5174`);
+  process.exit(1);
+}
+server.on('error', fatal);
+process.on('uncaughtException', e => {
+  if (e && FATAL.has(e.code)) return fatal(e);
+  console.error('[MindLocal] 未捕获异常：', e && e.message);
+});
+process.on('unhandledRejection', e => console.error('[MindLocal] 未处理的 Promise 拒绝：', e && (e.message || e)));
 
 server.listen(PORT, HOST, () => {
   console.log(`MindLocal running at http://localhost:${PORT}`);

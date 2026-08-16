@@ -20,7 +20,8 @@
   ML.newDoc = (name, root, folder) => ({
     id: ML.uid(),
     name: name || '未命名',
-    folder: folder || 'Q3',
+    folder: folder || '未分类',
+    starred: false,
     created: Date.now(),
     updated: Date.now(),
     root: root || ML.node(name || '中心主题'),
@@ -29,11 +30,116 @@
     history: [],   // {time,label,snapshot}
   });
 
+  /** 拼进 innerHTML 的用户数据一律先过这里。
+   *  能用 textContent 就别拼字符串；实在要拼（比如带图标的复合结构）就用 esc()。 */
+  const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  ML.esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ESC[c]);
+
+  /** 颜色只允许 #hex，挡住 `red;background:url(...)` 这类样式注入 */
+  ML.safeColor = (v, dflt) => (typeof v === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(v) ? v : (dflt || '#8A857A'));
+
+  /** 导入的 .mind 完全不可信：字段可能缺、类型可能不对，
+   *  也可能带着能注入 DOM 的字符串。这里逐字段重建一份干净文档，
+   *  只保留认识的字段，并把旧节点 id 映射到新 id，让评论还能挂得住。 */
+  ML.sanitizeDoc = function (raw, fallbackName) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('不是有效的 .mind 文件');
+    const CTRL = /[\u0000-\u001F\u007F]/g;
+    const str = (v, max) => (typeof v === 'string' ? v : '').replace(CTRL, '').slice(0, max || 200);
+    const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
+    const color = v => (typeof v === 'string' && /^#[0-9a-f]{3,8}$/i.test(v) ? v : undefined);
+
+    const idMap = new Map();
+    let count = 0;
+    const MAX_NODES = 50000, MAX_DEPTH = 200;
+
+    function node(n, depth) {
+      if (!n || typeof n !== 'object') return null;
+      if (++count > MAX_NODES) throw new Error('文件节点过多（超过 5 万），已中止');
+      if (depth > MAX_DEPTH) throw new Error('文件层级过深（超过 200 层），已中止');
+      const id = ML.uid();
+      if (typeof n.id === 'string') idMap.set(n.id, id);
+      const out = { id, text: str(n.text, 200) || '未命名', children: [] };
+      const c = color(n.color); if (c) out.color = c;
+      if (n.collapsed === true) out.collapsed = true;
+      const kids = Array.isArray(n.children) ? n.children : [];
+      for (const k of kids) { const cn = node(k, depth + 1); if (cn) out.children.push(cn); }
+      return out;
+    }
+
+    const root = node(raw.root, 0);
+    if (!root) throw new Error('不是有效的 .mind 文件：缺少 root');
+
+    const doc = ML.newDoc(str(raw.name, 80) || fallbackName || '导入的导图', root, str(raw.folder, 40) || '未分类');
+    doc.created = num(raw.created, Date.now());
+    doc.updated = num(raw.updated, Date.now());
+    doc.starred = raw.starred === true;
+
+    doc.notes = (Array.isArray(raw.notes) ? raw.notes : []).slice(0, 500).map(nt => ({
+      id: ML.uid(),
+      text: str(nt && nt.text, 500),
+      styleIdx: Math.max(0, Math.min(ML.NOTE_STYLES.length - 1, num(nt && nt.styleIdx, 0) | 0)),
+      x: num(nt && nt.x, 40), y: num(nt && nt.y, 40),
+      author: str(nt && nt.author, 20) || '我',
+      attachedTo: str(nt && nt.attachedTo, 60),
+    })).filter(nt => nt.text);
+
+    // 评论按 id 映射迁移，不再一刀切清空
+    doc.comments = (Array.isArray(raw.comments) ? raw.comments : []).slice(0, 1000).map(cm => {
+      const nodeId = idMap.get(cm && cm.nodeId);
+      if (!nodeId) return null;                       // 挂在已不存在的节点上，丢弃
+      return {
+        id: ML.uid(), nodeId,
+        author: str(cm.author, 20) || '我',
+        text: str(cm.text, 1000),
+        time: num(cm.time, Date.now()),
+        resolved: cm.resolved === true,
+        replies: (Array.isArray(cm.replies) ? cm.replies : []).slice(0, 50).map(r => ({
+          author: str(r && r.author, 20) || '我', text: str(r && r.text, 1000),
+        })).filter(r => r.text),
+      };
+    }).filter(cm => cm && cm.text);
+
+    doc.history = [];   // 历史快照里是旧 id，留着只会误导，不迁移
+    return doc;
+  };
+
+  /** 整体替换 root（恢复历史版本、语音撤销）之后，
+   *  原来挂在已不存在节点上的评论会变成永远看不见的孤儿数据。 */
+  ML.pruneOrphanComments = function (doc) {
+    if (!doc || !doc.comments || !doc.comments.length) return 0;
+    const alive = new Set();
+    ML.walk(doc.root, n => { alive.add(n.id); });
+    const before = doc.comments.length;
+    doc.comments = doc.comments.filter(c => alive.has(c.nodeId));
+    return before - doc.comments.length;
+  };
+
   // ---- 树工具 ----
-  ML.walk = function (node, fn, depth, parent) {
-    depth = depth || 0;
-    if (fn(node, depth, parent) === false) return false;
-    for (const c of node.children) if (ML.walk(c, fn, depth + 1, node) === false) return false;
+  // 递归版在几千层深的树上会直接栈溢出，这里用显式栈。
+  // 遍历顺序与原来一致（前序、子节点从左到右）。
+  ML.walk = function (root, fn, depth0, parent0) {
+    if (!root) return;
+    const stack = [[root, depth0 || 0, parent0]];
+    while (stack.length) {
+      const [node, depth, parent] = stack.pop();
+      if (fn(node, depth, parent) === false) return false;
+      const kids = node.children || [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i], depth + 1, node]);
+    }
+  };
+
+  /** 一次遍历建出「节点 id → 所属一级分支颜色」的表。
+   *  原来每渲染一个节点都调 branchColor，而它内部又要把每个分支走一遍，
+   *  12k 节点时光配色归属就要 ~1 秒，而且一次渲染里会重复算好几遍。 */
+  ML.branchColorMap = function (doc) {
+    const map = new Map();
+    const r = doc.root;
+    map.set(r.id, null);
+    r.children.forEach((b, i) => {
+      const color = b.color || ML.COLORS[i % ML.COLORS.length];
+      ML.walk(b, nd => { map.set(nd.id, color); });
+    });
+    return map;
   };
   ML.findNode = function (root, id) {
     let hit = null;
@@ -53,24 +159,7 @@
     return ML.COLORS[0];
   };
 
-  // ---- 持久化 ----
-  const LS_DOCS = 'mindlocal.docs';
-  const LS_CUR = 'mindlocal.currentDoc';
-  const LS_SET = 'mindlocal.settings';
-
-  ML.store = {
-    loadDocs() {
-      try { return JSON.parse(localStorage.getItem(LS_DOCS) || '[]'); } catch (e) { return []; }
-    },
-    saveDocs(docs) { localStorage.setItem(LS_DOCS, JSON.stringify(docs)); },
-    loadSettings() {
-      try { return Object.assign({ cloud: false, linkStyle: '手绘', mcp: { filesystem: true, linear: true, notion: true, github: false } }, JSON.parse(localStorage.getItem(LS_SET) || '{}')); }
-      catch (e) { return { cloud: false, linkStyle: '手绘', mcp: { filesystem: true, linear: true, notion: true, github: false } }; }
-    },
-    saveSettings(s) { localStorage.setItem(LS_SET, JSON.stringify(s)); },
-    getCurrentId() { return localStorage.getItem(LS_CUR); },
-    setCurrentId(id) { localStorage.setItem(LS_CUR, id); },
-  };
+  // 持久化在 js/store.js（IndexedDB）
 
   // ---- 示例文档（与设计稿一致） ----
   ML.sampleDoc = function () {

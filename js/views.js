@@ -40,6 +40,29 @@
       });
       input.addEventListener('keydown', e => {
         e.stopPropagation();
+        // Ctrl/Cmd+Enter 必须先判：否则会被下面的普通 Enter 分支吃掉，
+        // 结果只新增一个空条目，AI 补全根本不触发
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          if (input.dataset.aiBusy) return;
+          input.dataset.aiBusy = '1';
+          const docId = doc.id;      // 结果回来时必须还是这份文档
+          ML.toast({ msg: '正在为「' + node.text + '」补全下一层…', ava: 'AI', avaColor: '#3D4FB8' });
+          ML.ai.suggestChildren(node, doc).then(sugg => {
+            if (ML.app.doc.id !== docId) {
+              // 等待期间用户换了文档：改 A 却对 B commit，会把 B 的历史和保存都带歪
+              ML.toast({ msg: '已切换文档，上一份的补全结果已丢弃' });
+              return;
+            }
+            sugg.forEach(t => node.children.push(ML.node(t)));
+            node.collapsed = false;
+            ML.commit('AI 补全下一层', { skipRender: true });
+            vw.renderOutline();
+            ML.toast({ msg: 'AI 已为「' + node.text + '」补全 ' + sugg.length + ' 项' });
+          }).catch(err => ML.toast({ msg: '补全失败：' + (err.message || err) }))
+            .then(() => { delete input.dataset.aiBusy; });   // 失败也要解锁，否则这一行再也点不动
+          return;
+        }
         if (e.key === 'Enter') {
           e.preventDefault();
           input.blur();
@@ -90,21 +113,6 @@
             ML.commit('大纲删除条目', { skipRender: true });
             vw.renderOutline();
           }
-        } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-          // AI 补下一层（真实模型是异步的，先给个占位提示）
-          e.preventDefault();
-          if (input.dataset.aiBusy) return;
-          input.dataset.aiBusy = '1';
-          ML.toast({ msg: '正在为「' + node.text + '」补全下一层…', ava: 'AI', avaColor: '#3D4FB8' });
-          ML.ai.suggestChildren(node, doc).then(sugg => {
-            sugg.forEach(t => node.children.push(ML.node(t)));
-            node.collapsed = false;
-            ML.commit('AI 补全下一层', { skipRender: true });
-            vw.renderOutline();
-            ML.toast({ msg: 'AI 已为「' + node.text + '」补全 ' + sugg.length + ' 项' });
-          }).catch(err => {
-            ML.toast({ msg: '补全失败：' + (err.message || err) });
-          }).then(() => { delete input.dataset.aiBusy; });
         }
       });
       list.appendChild(row);
@@ -163,72 +171,256 @@
   vw.presentReset = function () { slideIdx = 0; };
 
   // ================= 文件库 =================
-  let libFolder = null; // null = 全部
+  let libFolder = null; // null = 全部；'★' = 收藏
   let libQuery = '';
+
+  const folderOf = d => d.folder || '未分类';
+  const nodeCount = d => ML.countNodes(d.root);
+
+  /** 文件夹列表 = 文档里出现过的 + 用户手动建的空文件夹 */
+  function allFolders() {
+    const set = new Set(ML.app.docs.map(folderOf));
+    (ML.app.settings.folders || []).forEach(f => set.add(f));
+    return [...set].sort((a, b) => a.localeCompare(b, 'zh'));
+  }
+
+  function saveFolders(list) {
+    ML.app.settings.folders = list;
+    ML.store.saveSettings(ML.app.settings);
+  }
+
   vw.renderLibrary = function () {
     const app = ML.app;
-    // 文件夹树
-    const folders = {};
-    app.docs.forEach(d => { folders[d.folder || '未分类'] = (folders[d.folder || '未分类'] || 0) + 1; });
+
+    // ---- 侧栏文件夹树 ----
+    const counts = {};
+    app.docs.forEach(d => { counts[folderOf(d)] = (counts[folderOf(d)] || 0) + 1; });
     const tree = $('#libTree');
     tree.innerHTML = '';
-    const mkFolder = (name, cnt, active, indent) => {
+
+    const mkItem = (name, cnt, active, opts) => {
       const el = document.createElement('div');
       el.className = 'lib-item' + (active ? ' active' : '');
-      if (indent) el.style.paddingLeft = indent + 'px';
-      el.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${active ? '#3D4FB8' : '#8A857A'}" stroke-width="1.8" stroke-linecap="round"><path d="M4 7.5A2 2 0 016 5.5h3.6l1.8 2.2H18a2 2 0 012 2v7.3a2 2 0 01-2 2H6a2 2 0 01-2-2z"/></svg><span></span>${cnt != null ? `<span class="cnt">${cnt}</span>` : ''}`;
-      el.querySelector('span').textContent = name;
+      if (opts && opts.indent) el.style.paddingLeft = opts.indent + 'px';
+      const icon = opts && opts.icon
+        ? opts.icon
+        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${active ? '#3D4FB8' : '#8A857A'}" stroke-width="1.8" stroke-linecap="round"><path d="M4 7.5A2 2 0 016 5.5h3.6l1.8 2.2H18a2 2 0 012 2v7.3a2 2 0 01-2 2H6a2 2 0 01-2-2z"/></svg>`;
+      el.innerHTML = icon + '<span class="f-name"></span>' + (cnt != null ? `<span class="cnt">${cnt}</span>` : '');
+      el.querySelector('.f-name').textContent = name;
       return el;
     };
-    const all = mkFolder('Mind（全部）', app.docs.length, libFolder === null, 0);
+
+    const all = mkItem('全部文档', app.docs.length, libFolder === null);
     all.addEventListener('click', () => { libFolder = null; vw.renderLibrary(); });
     tree.appendChild(all);
-    Object.keys(folders).sort().forEach(f => {
-      const el = mkFolder(f, folders[f], libFolder === f, 24);
+
+    const starCount = app.docs.filter(d => d.starred).length;
+    const star = mkItem('收藏', starCount, libFolder === '★', {
+      icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="${libFolder === '★' ? '#B8801E' : 'none'}" stroke="${libFolder === '★' ? '#B8801E' : '#8A857A'}" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3.6l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.8l5.9-.8z"/></svg>`,
+    });
+    star.addEventListener('click', () => { libFolder = '★'; vw.renderLibrary(); });
+    tree.appendChild(star);
+
+    allFolders().forEach(f => {
+      const el = mkItem(f, counts[f] || 0, libFolder === f, { indent: 22 });
       el.addEventListener('click', () => { libFolder = f; vw.renderLibrary(); });
+      el.addEventListener('contextmenu', e => { e.preventDefault(); folderMenu(e, f); });
       tree.appendChild(el);
     });
-    const bytes = JSON.stringify(app.docs).length;
-    $('#libDisk').textContent = `本地 · ${app.docs.length} 个 .mind · ${(bytes / 1024).toFixed(0)} KB`;
-    $('#libPath').textContent = '~/Documents/Mind' + (libFolder ? '/' + libFolder : '');
 
-    // 文档网格
-    const grid = $('#libGrid');
-    grid.innerHTML = '';
-    let docs = app.docs.filter(d => !libFolder || d.folder === libFolder);
+    $('#libDisk').textContent = `${app.docs.length} 个文档 · ${(JSON.stringify(app.docs).length / 1024).toFixed(0)} KB`;
+    $('#libPath').textContent = libFolder === '★' ? '收藏' : (libFolder || '全部文档');
+
+    // ---- 筛选 / 搜索 / 排序 ----
+    let docs = app.docs.filter(d =>
+      libFolder === null ? true : libFolder === '★' ? d.starred : folderOf(d) === libFolder);
+
     if (libQuery) {
       const q = libQuery.toLowerCase();
-      docs = docs.filter(d => {
-        let hit = d.name.toLowerCase().includes(q);
-        if (!hit) ML.walk(d.root, n => { if (n.text.toLowerCase().includes(q)) { hit = true; return false; } });
-        return hit;
-      });
+      docs = docs.map(d => {
+        let hits = 0, first = '';
+        if (d.name.toLowerCase().includes(q)) hits++;
+        ML.walk(d.root, n => {
+          if (n.text.toLowerCase().includes(q)) { hits++; if (!first) first = n.text; }
+        });
+        return { d, hits, first };
+      }).filter(x => x.hits).sort((a, b) => b.hits - a.hits).map(x => Object.assign(x.d, { __hit: x.first }));
     }
-    docs.sort((a, b) => b.updated - a.updated);
+
+    const sort = ML.app.settings.librarySort || 'updated';
+    const cmp = {
+      updated: (a, b) => b.updated - a.updated,
+      created: (a, b) => (b.created || 0) - (a.created || 0),
+      name: (a, b) => a.name.localeCompare(b.name, 'zh'),
+      size: (a, b) => nodeCount(b) - nodeCount(a),
+    }[sort] || ((a, b) => b.updated - a.updated);
+    if (!libQuery) docs.sort(cmp);
+    $('#libSort').value = sort;
+    $('#libCount').textContent = docs.length ? `${docs.length} 个` : '';
+
+    // ---- 卡片 ----
+    const grid = $('#libGrid');
+    grid.innerHTML = '';
     docs.forEach(d => {
       const card = document.createElement('div');
       card.className = 'lib-card' + (d.id === app.doc.id ? ' current' : '');
       card.innerHTML = `<div class="lib-thumb">${thumbSvg(d)}</div>
         <div class="lib-info"><div class="lib-name"></div>
-        <div class="lib-meta"><span class="dot-g2"></span><span>${ML.fmtAgo(d.updated)} · 本地</span></div></div>
-        <span class="lib-del" title="删除"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg></span>`;
+        <div class="lib-meta"><span class="dot-g2"></span><span class="lib-sub"></span></div></div>
+        <button class="lib-card-star${d.starred ? ' on' : ''}" title="收藏"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3.6l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.8l5.9-.8z"/></svg></button>
+        <button class="lib-card-menu" title="更多"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></button>`;
       card.querySelector('.lib-name').textContent = d.name;
+      card.querySelector('.lib-sub').textContent = d.__hit
+        ? '命中：' + d.__hit.slice(0, 18)
+        : `${ML.fmtAgo(d.updated)} · ${nodeCount(d)} 节点 · ${folderOf(d)}`;
+      delete d.__hit;
+
       card.addEventListener('click', e => {
-        if (e.target.closest('.lib-del')) return;
+        if (e.target.closest('.lib-card-menu,.lib-card-star')) return;
         ML.openDoc(d.id);
         ML.setView('canvas');
       });
-      card.querySelector('.lib-del').addEventListener('click', () => {
-        if (!confirm('删除「' + d.name + '」？此操作不可恢复。')) return;
-        ML.deleteDoc(d.id);
+      card.querySelector('.lib-card-star').addEventListener('click', e => {
+        e.stopPropagation();
+        d.starred = !d.starred;
+        ML.store.putDoc(d);
         vw.renderLibrary();
       });
+      card.querySelector('.lib-card-menu').addEventListener('click', e => { e.stopPropagation(); docMenu(e, d); });
+      card.addEventListener('contextmenu', e => { e.preventDefault(); docMenu(e, d); });
       grid.appendChild(card);
     });
+
     if (!docs.length) {
-      grid.innerHTML = '<div style="grid-column:1/-1;font:400 13px/1.6 var(--sans);color:#9A9488;padding:30px;text-align:center">没有找到文档。点右上角「新建 · 一句话生成」开始。</div>';
+      grid.innerHTML = `<div class="lib-empty">${libQuery ? '没有匹配的文档' : '这里还没有文档'}<br><span>点右上角「新建空白」或「一句话生成」开始</span></div>`;
     }
   };
+
+  // ---- 右键 / 更多菜单 ----
+  function openMenu(ev, items) {
+    document.querySelectorAll('.ctx-menu').forEach(m => m.remove());
+    const m = document.createElement('div');
+    m.className = 'ctx-menu';
+    items.forEach(it => {
+      if (it === '-') { const d = document.createElement('div'); d.className = 'ctx-sep'; m.appendChild(d); return; }
+      const el = document.createElement('div');
+      el.className = 'ctx-item' + (it.danger ? ' danger' : '');
+      el.textContent = it.label;
+      el.addEventListener('click', () => { m.remove(); it.run(); });
+      m.appendChild(el);
+    });
+    document.body.appendChild(m);
+    const r = m.getBoundingClientRect();
+    m.style.left = Math.min(ev.clientX, innerWidth - r.width - 8) + 'px';
+    m.style.top = Math.min(ev.clientY, innerHeight - r.height - 8) + 'px';
+    const close = e => { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('mousedown', close); } };
+    setTimeout(() => document.addEventListener('mousedown', close), 0);
+  }
+
+  function docMenu(ev, d) {
+    openMenu(ev, [
+      { label: '打开', run: () => { ML.openDoc(d.id); ML.setView('canvas'); } },
+      { label: '重命名…', run: () => renameDoc(d) },
+      { label: d.starred ? '取消收藏' : '收藏', run: () => { d.starred = !d.starred; ML.store.putDoc(d); vw.renderLibrary(); } },
+      { label: '创建副本', run: () => duplicateDoc(d) },
+      { label: '移动到…', run: () => moveDoc(ev, d) },
+      '-',
+      { label: '导出 .mind', run: () => exportOne(d) },
+      { label: '删除', danger: true, run: () => removeDoc(d) },
+    ]);
+  }
+
+  function folderMenu(ev, f) {
+    openMenu(ev, [
+      { label: '重命名文件夹…', run: () => renameFolder(f) },
+      { label: '删除文件夹', danger: true, run: () => deleteFolder(f) },
+    ]);
+  }
+
+  async function renameDoc(d) {
+    const name = prompt('重命名文档', d.name);
+    if (name == null) return;
+    const t = name.trim();
+    if (!t || t === d.name) return;
+    d.name = t;
+    d.updated = Date.now();
+    await ML.store.putDoc(d);
+    if (ML.app.doc.id === d.id) ML.render();
+    vw.renderLibrary();
+    ML.toast({ msg: '已重命名为「' + t + '」' });
+  }
+
+  async function duplicateDoc(d) {
+    const copy = JSON.parse(JSON.stringify(d));
+    copy.id = ML.uid();
+    copy.name = d.name + ' 副本';
+    copy.created = copy.updated = Date.now();
+    copy.starred = false;
+    // 节点 id 必须重新生成，否则两份文档 id 撞车
+    ML.walk(copy.root, n => { n.id = ML.uid(); });
+    copy.comments = [];
+    copy.history = [];
+    ML.app.docs.push(copy);
+    await ML.store.putDoc(copy);
+    vw.renderLibrary();
+    ML.toast({ msg: '已创建副本「' + copy.name + '」' });
+  }
+
+  function moveDoc(ev, d) {
+    const items = allFolders().filter(f => f !== folderOf(d)).map(f => ({
+      label: f,
+      run: async () => { d.folder = f; d.updated = Date.now(); await ML.store.putDoc(d); vw.renderLibrary(); ML.toast({ msg: `已移到「${f}」` }); },
+    }));
+    items.push('-', {
+      label: '新建文件夹…',
+      run: async () => {
+        const f = (prompt('新文件夹名称') || '').trim();
+        if (!f) return;
+        saveFolders([...new Set([...(ML.app.settings.folders || []), f])]);
+        d.folder = f; d.updated = Date.now();
+        await ML.store.putDoc(d);
+        vw.renderLibrary();
+      },
+    });
+    openMenu(ev, items);
+  }
+
+  function exportOne(d) {
+    const blob = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = d.name + '.mind';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  async function removeDoc(d) {
+    if (!confirm(`删除「${d.name}」？\n它有 ${nodeCount(d)} 个节点，删除后无法恢复。`)) return;
+    await ML.deleteDoc(d.id);
+    vw.renderLibrary();
+  }
+
+  async function renameFolder(f) {
+    const name = (prompt('重命名文件夹', f) || '').trim();
+    if (!name || name === f) return;
+    const moved = ML.app.docs.filter(d => folderOf(d) === f);
+    moved.forEach(d => { d.folder = name; });
+    await ML.store.putDocs(moved);
+    saveFolders(allFolders().map(x => (x === f ? name : x)));
+    if (libFolder === f) libFolder = name;
+    vw.renderLibrary();
+    ML.toast({ msg: `文件夹已改名为「${name}」，${moved.length} 个文档已跟随` });
+  }
+
+  async function deleteFolder(f) {
+    const inside = ML.app.docs.filter(d => folderOf(d) === f);
+    if (inside.length && !confirm(`删除文件夹「${f}」？\n里面 ${inside.length} 个文档会移到「未分类」，不会被删除。`)) return;
+    inside.forEach(d => { d.folder = '未分类'; });
+    if (inside.length) await ML.store.putDocs(inside);
+    saveFolders((ML.app.settings.folders || []).filter(x => x !== f));
+    if (libFolder === f) libFolder = null;
+    vw.renderLibrary();
+  }
 
   function thumbSvg(doc) {
     // 迷你缩略图：根 + 一级分支
@@ -246,10 +438,25 @@
     return s;
   }
 
+  // 供自动化测试直接驱动（生产路径走右键菜单）
+  vw.__renameDoc = renameDoc; vw.__duplicateDoc = duplicateDoc; vw.__removeDoc = removeDoc;
+
   vw.initLibrary = function () {
     $('#libSearch').addEventListener('input', e => { libQuery = e.target.value.trim(); vw.renderLibrary(); });
     $('#btnLibNew').addEventListener('click', () => ML.gen.open());
     $('#btnLibBlank').addEventListener('click', () => ML.newBlankDoc());
+    $('#libSort').addEventListener('change', e => {
+      ML.app.settings.librarySort = e.target.value;
+      ML.store.saveSettings(ML.app.settings);
+      vw.renderLibrary();
+    });
+    $('#btnNewFolder').addEventListener('click', () => {
+      const f = (prompt('新文件夹名称') || '').trim();
+      if (!f) return;
+      saveFolders([...new Set([...(ML.app.settings.folders || []), f])]);
+      libFolder = f;
+      vw.renderLibrary();
+    });
     $('#btnImport').addEventListener('click', () => $('#fileImport').click());
     $('#fileImport').addEventListener('change', e => {
       const file = e.target.files[0];
@@ -257,12 +464,10 @@
       const reader = new FileReader();
       reader.onload = () => {
         try {
-          const data = JSON.parse(reader.result);
-          if (!data.root || !data.root.text) throw new Error('不是有效的 .mind 文件');
-          const doc = Object.assign(ML.newDoc(data.name || file.name.replace(/\.(mind|json)$/, '')), data);
-          doc.id = ML.uid();
+          // 文件完全不可信：逐字段重建，别把原始 JSON 直接塞进文库
+          const doc = ML.sanitizeDoc(JSON.parse(reader.result), file.name.replace(/\.(mind|json)$/, ''));
           ML.app.docs.push(doc);
-          ML.saveAll();
+          ML.store.putDoc(doc);
           ML.openDoc(doc.id);
           ML.setView('canvas');
           ML.toast({ msg: '已导入「' + doc.name + '」' });
@@ -280,7 +485,7 @@
     ML.TEMPLATES.forEach(t => {
       const card = document.createElement('div');
       card.className = 'tpl-card';
-      card.innerHTML = tplThumb(t) + `<div><div class="tpl-name">${t.name}</div><div class="tpl-desc">${t.desc}</div></div>`;
+      card.innerHTML = tplThumb(t) + `<div><div class="tpl-name">${ML.esc(t.name)}</div><div class="tpl-desc">${ML.esc(t.desc)}</div></div>`;
       card.addEventListener('click', () => {
         ML.createDoc({ root: t.make(), folder: '模板', msg: '已从「' + t.name + '」模板创建' });
       });
@@ -311,6 +516,7 @@
   ];
   vw.renderMcp = function () {
     const s = ML.app.settings;
+    if (!s.mcp) s.mcp = { filesystem: true, linear: true, notion: true, github: false };
     const list = $('#mcpList');
     list.innerHTML = '';
     MCP_SERVERS.forEach(m => {
@@ -351,15 +557,6 @@
   // ================= 同步设置 =================
   vw.initSync = function () {
     const s = ML.app.settings;
-    const sw = $('#swCloud');
-    const syncCloudUi = () => {
-      sw.classList.toggle('on', s.cloud);
-      $('#tbCloudChip').classList.toggle('on', s.cloud);
-      $('#tbCloudText').textContent = s.cloud ? '云同步已开启' : '云同步已关闭';
-    };
-    sw.addEventListener('click', () => { s.cloud = !s.cloud; ML.store.saveSettings(s); syncCloudUi(); ML.toast({ msg: s.cloud ? '云同步已开启（演示：仅本地标记）' : '云同步已关闭' }); });
-    syncCloudUi();
-
     $('#btnAiCheck').addEventListener('click', async () => {
       $('#aiStatusDesc').textContent = '正在探测…';
       const e = await ML.ai.engine.probe();
@@ -367,6 +564,29 @@
       ML.toast({ msg: e.ready ? '已连接 ' + e.provider + ' ' + e.model : 'AI 未连接：' + (e.lastError || '未知原因') });
     });
 
+    $('#btnImportAll').addEventListener('click', () => $('#fileImportAll').click());
+    $('#fileImportAll').addEventListener('change', e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const list = JSON.parse(reader.result);
+          if (!Array.isArray(list)) throw new Error('不是备份文件');
+          const add = [];
+          for (const raw of list.slice(0, 2000)) {
+            try { add.push(ML.sanitizeDoc(raw)); } catch (err2) { /* 跳过坏条目 */ }
+          }
+          add.forEach(d => ML.app.docs.push(d));
+          await ML.store.putDocs(add);
+          ML.toast({ msg: `已导入 ${add.length} 个文档`
+            + (list.length > add.length ? `（跳过 ${list.length - add.length} 个无法解析的）` : '') });
+          vw.renderSync();
+        } catch (err) { alert('导入失败：' + err.message); }
+      };
+      reader.readAsText(file);
+      e.target.value = '';
+    });
     $('#btnExportAll').addEventListener('click', () => {
       const blob = new Blob([JSON.stringify(ML.app.docs, null, 2)], { type: 'application/json' });
       const a = document.createElement('a');
@@ -381,7 +601,19 @@
       vw.renderSync();
     });
   };
-  vw.renderSync = function () {
+  vw.renderSync = async function () {
+    try {
+      const u = await ML.store.usage();
+      const mb = n => (n / 1048576).toFixed(1) + ' MB';
+      const engine = u.engine === 'indexeddb' ? 'IndexedDB' : 'localStorage（容量有限）';
+      $('#storageDesc').textContent = (ML.store.degraded ? '⚠ ' + ML.store.degraded + ' · ' : '')
+        + `${engine} · ${u.docs} 个文档 · ${(u.bytes / 1024).toFixed(0)} KB`
+        + (u.quota && u.quota.total ? ` · 浏览器已用 ${mb(u.quota.used)} / ${mb(u.quota.total)}` : '');
+    } catch (e) { $('#storageDesc').textContent = '统计失败：' + (e.message || e); }
+    vw.renderSyncRest();
+  };
+  vw.renderSyncRest = function () {
+    if (!ML.app.doc) return;
     $('#histStat').textContent = '保留 20 步 · 当前 ' + ML.app.doc.history.length + ' 条';
     $('#statNodes').textContent = ML.countNodes(ML.app.doc.root);
     if (ML.bootMs) $('#statBoot').textContent = (ML.bootMs / 1000).toFixed(1) + 's';
