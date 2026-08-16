@@ -442,6 +442,9 @@
   let asrCtx = null;           // 16kHz AudioContext
   let asrNode = null;          // AudioWorkletNode
   let asrStream = null;        // 麦克风 MediaStream
+  const AI_COOLDOWN = 60000;   // 同一个 AI 任务的最短间隔
+  let aiLastRun = {};          // task -> 上次执行时间
+  let liveChunk = '';          // 当前正在处理的这段转写，给否定判断用
   let recBuf = [];             // 已定稿、尚未送给模型的句子
   let liveWritten = [];        // 已写入画布的节点，用于渲染标签
   let extracting = false;      // 防止抽取请求叠加
@@ -476,6 +479,7 @@
   function startLive() {
     liveSec = 0; livePaused = false;
     recBuf = []; liveWritten = []; extracting = false; lastExtractSec = 0; actionLog = []; liveUndo = []; recentSaid = [];
+    aiLastRun = {}; liveChunk = '';
     asrOn = false; asrError = '';
     liveSession++; asrSeq = 0; asrNext = 1; asrHold.clear();
     abortAllAsr();
@@ -1111,6 +1115,21 @@
       }
       const t = TASK[a.task];
       if (!t) return false;
+
+      // 否定句里往往就带着任务名：「你不要再找出缺失的分支了」——
+      // 模型只认出「找出缺失的分支」这几个字就当指令执行了。
+      // 这类重操作宁可漏做也不能误做，听到否定词就整条跳过。
+      if (/不要|不用|别再|别|停下|停止|不需要|够了/.test(liveChunk)) {
+        liveLog({ text: t[0], undo: true }, `听到否定，没有执行「${t[0]}」`, null);
+        return false;
+      }
+
+      // 冷却：同一个任务 60 秒内只跑一次。模型在连续几轮里反复吐同一个 op 时，
+      // 原来会一轮跑一次，右侧面板被刷屏，而且每次都真的花钱调模型。
+      const now = Date.now();
+      if (aiLastRun[a.task] && now - aiLastRun[a.task] < AI_COOLDOWN) return false;
+      aiLastRun[a.task] = now;
+
       ML.panels.runAi(t[0], t[1]);                              // 结果落到右侧 Copilot 面板
       liveLog({ text: t[0] }, `Copilot 正在「${t[0]}」`, { op: 'ai', nodes: [t[0]] });
       return true;
@@ -1140,6 +1159,7 @@
   }
 
   pn.__applyLiveAction = applyLiveAction;
+  pn.__setLiveChunk = c => { liveChunk = c; };   // 供测试驱动否定判断
   pn.__landSeg = landSeg;                     // 供测试驱动乱序场景
   pn.__recBuf = () => recBuf;
   pn.__resetAsrOrder = () => { asrSeq = 0; asrNext = 1; asrHold.clear(); recBuf = []; };
@@ -1168,6 +1188,7 @@
     const chunk = recBuf.join('。');
     if (chunk.length < 12) return;
     recBuf = [];
+    liveChunk = chunk;                 // 否定判断要看这一整段原话
     lastExtractSec = liveSec;
     extracting = true;
     renderLiveTags(true);
