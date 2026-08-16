@@ -123,12 +123,16 @@ input{font-family:var(--sans);outline:none}
 /* ===== 画布 ===== */
 .canvas-wrap{flex:1;position:relative;overflow:hidden;background:var(--canvas);background-image:radial-gradient(rgba(28,27,24,.10) 1px,transparent 1px);background-size:22px 22px;cursor:grab}
 .canvas-wrap.panning{cursor:grabbing}
-.canvas-stage{position:absolute;left:0;top:0;transform-origin:0 0}
+/* 画布上的内容一律不可选：拖动时浏览器会当成拖选文字，把沿途卡片刷成蓝色选区。
+   Safari 到 16.4 才认不带前缀的 user-select，所以两个都写。
+   编辑中的输入框和便签正文要能选，单独放回来。 */
+.canvas-stage{position:absolute;left:0;top:0;transform-origin:0 0;-webkit-user-select:none;user-select:none}
+.canvas-stage input,.canvas-stage textarea,.canvas-stage [contenteditable="true"]{-webkit-user-select:text;user-select:text}
 .edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
 .edges path.edge-anim{stroke-dasharray:900;animation:ml-draw 1.2s cubic-bezier(.3,.7,.2,1) both}
 .nodes,.stickies{position:absolute;left:0;top:0}
 
-.mm-node{position:absolute;display:flex;align-items:center;border-radius:9px;background:var(--paper);border:1px solid var(--line2);padding:0 13px;font:400 13px/1.3 var(--sans);color:var(--ink2);box-shadow:0 1px 2px rgba(28,27,24,.05);cursor:pointer;user-select:none;white-space:nowrap;gap:8px}
+.mm-node{position:absolute;display:flex;align-items:center;border-radius:9px;background:var(--paper);border:1px solid var(--line2);padding:0 13px;font:400 13px/1.3 var(--sans);color:var(--ink2);box-shadow:0 1px 2px rgba(28,27,24,.05);cursor:pointer;-webkit-user-select:none;user-select:none;white-space:nowrap;gap:8px}
 .mm-node:hover{border-color:rgba(28,27,24,.3)}
 .mm-node.depth0{border-radius:14px;background:var(--ink);color:var(--paper);border:0;box-shadow:0 6px 18px -6px rgba(28,27,24,.5);padding:10px 18px;white-space:normal;min-width:170px}
 .mm-node.depth0 .mm-title{font:600 16px/1.3 var(--serif)}

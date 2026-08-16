@@ -273,6 +273,10 @@
     el.addEventListener('mousedown', e => {
       if (editing) return;
       e.stopPropagation();
+      // 不挡默认行为的话，浏览器会把「按住拖」当成拖选文字：
+      // 一路拖过去，沿途卡片的文字全被刷成蓝色选区。
+      // 放在 editing 判断之后，编辑框里的光标定位不受影响。
+      e.preventDefault();
       // 注意：ML.select 会整层重渲染，el 随即失效 —— 拖拽里必须重新取元素
       if (ML.app.sel !== node.id) { ML.select(node.id); }
       startNodeDrag(e, node, depth);
@@ -587,6 +591,7 @@
       el.addEventListener('mousedown', e => {
         if (e.target.closest('.sticky-del') || el.querySelector('[contenteditable="true"]')) return;
         e.stopPropagation();
+        e.preventDefault();                 // 同上：别让拖便签变成拖选文字
         const start = clientToStage(e.clientX, e.clientY);
         const ox = start.x - note.x, oy = start.y - note.y;
         el.classList.add('drag');
@@ -643,6 +648,10 @@
   function bindPanZoom() {
     wrap.addEventListener('mousedown', e => {
       if (e.target.closest('.mm-node,.sticky,.live-panel,.minimap,.node-float,.ai-hint,.mm-ghost,.mm-suggest')) return;
+      e.preventDefault();                   // 空白处平移画布，同样不该拖出文字选区
+      // 按下之前页面上可能已有选区（比如刚双击过标题），拖起来会一路刷蓝，先清掉
+      const sel = window.getSelection && window.getSelection();
+      if (sel && sel.rangeCount) sel.removeAllRanges();
       ML.select(null);
       cv.dismissInline();
       const app = ML.app;
